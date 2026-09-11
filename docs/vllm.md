@@ -134,6 +134,7 @@ from self_speculation import (
     VLLMEngine,
     VLLMHTTPDraftFeedback,
     install_self_speculation_routes,
+    render_qwen_json_tool_prompt,
 )
 
 MODEL = "YOUR_MODEL"
@@ -152,6 +153,15 @@ def render(request) -> str:
         tools=list(request.tools) or None,
         tokenize=False,
         add_generation_prompt=True,
+    )
+
+
+def render_qwen_json(request) -> str:
+    return render_qwen_json_tool_prompt(
+        tokenizer,
+        list(request.messages),
+        list(request.tools),
+        enable_thinking=False,
     )
 
 
@@ -175,6 +185,7 @@ control_plane = SelfSpeculationControlPlane(
         fork_engine,
         encode,
         prompt_renderer=render,
+        prompt_renderers={"qwen_json_tools": render_qwen_json},
         max_draft_tokens=28,
     ),
 )
@@ -305,20 +316,23 @@ thread so they do not block the controller event loop.
 
 ## Model-format choices
 
-The forced prefix, decoder branch, and draft formatter boundary must describe
-the same model format. Built-in combinations include:
+Prefer one `actor_profile` so the forced prefix, decoder branch, formatter, and
+boundary are resolved together. `format` / `draft_format` remain compatibility
+overrides. Built-in combinations include:
 
-| Model output family | Decoder name | Typical forced boundary |
+| Profile / legacy family | Decoder | Typical forced boundary |
 | --- | --- | --- |
-| Tagged/Hermes JSON | `tagged_json` | `<tool_call>` |
-| Qwen XML function form | `qwen_xml` | `<tool_call>` |
-| DeepSeek DSML | `deepseek_dsml` | `<｜DSML｜tool_calls>` |
+| `qwen3_tagged_json` | `tagged_json` | `<tool_call>` |
+| `qwen35_xml` | `qwen_xml` | `<tool_call>` |
+| `qwen35_tagged_json` | `tagged_json` | `<tool_call>` |
+| `deepseek_v4_dsml` | `deepseek_dsml` | `<｜DSML｜tool_calls>` |
 | DeepSeek V3/R1 special tokens | `deepseek_v3` | `<｜tool▁calls▁begin｜>` |
 | Pythonic calls | `pythonic` | `<|python_tag|>` |
 
 When a forced prefix includes more than the top-level boundary, set the
 decoder's `initial_text` to the complete forced text. For an unsupported model,
-register a parser and provide matching formatter/boundary callbacks.
+register a `ToolCallProfile` plus matching parser, formatter, and optional
+profile-specific prompt renderer registries on `SnapshotForkRunner`.
 
 ## Original SPORK endpoint compatibility
 

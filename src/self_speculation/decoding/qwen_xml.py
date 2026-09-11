@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from html import unescape
 
 from ..models import ToolCall
 
@@ -47,7 +48,7 @@ class QwenXmlToolCallParser:
     def parse(self, text: str) -> tuple[ToolCall, ...]:
         calls: list[ToolCall] = []
         for index, match in enumerate(_FUNCTION_RE.finditer(text)):
-            function_name = match.group(1).strip()
+            function_name = unescape(match.group(1)).strip()
             if not function_name:
                 continue
             body = match.group(2)
@@ -65,13 +66,18 @@ class QwenXmlToolCallParser:
                 )
             ):
                 continue
-            arguments = {
-                parameter.group(1).strip(): _trim_wrapping_newline(
-                    parameter.group(2)
+            arguments: dict[str, str] = {}
+            malformed = False
+            for parameter in parameters:
+                parameter_name = unescape(parameter.group(1)).strip()
+                if not parameter_name or parameter_name in arguments:
+                    malformed = True
+                    break
+                arguments[parameter_name] = unescape(
+                    _trim_wrapping_newline(parameter.group(2))
                 )
-                for parameter in parameters
-                if parameter.group(1).strip()
-            }
+            if malformed:
+                continue
             calls.append(
                 ToolCall(
                     name=function_name,

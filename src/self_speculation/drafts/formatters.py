@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass
+from html import escape
 from typing import Any
 
 from ..models import ToolCall
@@ -17,6 +20,53 @@ class ToolCallSyntax:
     boundary: str
     probe_prefix: str
     close: str | None = None
+
+
+ToolCallFormatter = Callable[[tuple[ToolCall, ...]], str]
+
+
+class FormatterRegistrationError(ValueError):
+    pass
+
+
+class ToolCallFormatterRegistry:
+    """Named serializers selected by a model protocol Profile."""
+
+    def __init__(self) -> None:
+        self._formatters: OrderedDict[str, ToolCallFormatter] = OrderedDict()
+
+    def register(
+        self,
+        name: str,
+        formatter: ToolCallFormatter,
+        *,
+        replace: bool = False,
+    ) -> None:
+        normalized = name.strip().lower()
+        if not normalized:
+            raise FormatterRegistrationError("formatter name must not be empty")
+        if not callable(formatter):
+            raise FormatterRegistrationError("formatter must be callable")
+        if normalized in self._formatters and not replace:
+            raise FormatterRegistrationError(
+                f"formatter {normalized!r} is already registered"
+            )
+        self._formatters[normalized] = formatter
+
+    def names(self) -> tuple[str, ...]:
+        return tuple(self._formatters)
+
+    def formatter(self, name: str) -> ToolCallFormatter:
+        normalized = name.strip().lower()
+        try:
+            return self._formatters[normalized]
+        except KeyError as error:
+            raise FormatterRegistrationError(
+                f"unknown tool-call formatter {name!r}"
+            ) from error
+
+    def format(self, name: str, calls: tuple[ToolCall, ...]) -> str:
+        return self.formatter(name)(calls)
 
 
 _TOOL_CALL_SYNTAXES = {
@@ -63,24 +113,28 @@ def _json_call(call: ToolCall) -> dict[str, Any]:
 
 
 def _qwen_function(call: ToolCall) -> str:
-    body = f"<function={call.name}>"
+    body = f"<function={escape(call.name, quote=False)}>"
     arguments = call.arguments if isinstance(call.arguments, dict) else {"value": call.arguments}
     for key, value in arguments.items():
         rendered = value if isinstance(value, str) else _json(value)
-        body += f"\n<parameter={key}>\n{rendered}\n</parameter>"
+        body += (
+            f"\n<parameter={escape(str(key), quote=False)}>\n"
+            f"{escape(rendered, quote=False)}\n</parameter>"
+        )
     return body + "\n</function>"
 
 
 def _dsml_invoke(call: ToolCall) -> str:
-    body = f'<｜DSML｜invoke name="{call.name}">'
+    call_id = f' id="{escape(call.call_id, quote=True)}"' if call.call_id else ""
+    body = f'<｜DSML｜invoke name="{escape(call.name, quote=True)}"{call_id}>'
     arguments = call.arguments if isinstance(call.arguments, dict) else {"value": call.arguments}
     for key, value in arguments.items():
         is_string = isinstance(value, str)
         rendered = value if is_string else _json(value)
         flag = "true" if is_string else "false"
         body += (
-            f'\n<｜DSML｜parameter name="{key}" string="{flag}">'
-            f"{rendered}</｜DSML｜parameter>"
+            f'\n<｜DSML｜parameter name="{escape(str(key), quote=True)}" string="{flag}">'
+            f"{escape(rendered, quote=False)}</｜DSML｜parameter>"
         )
     return body + "\n</｜DSML｜invoke>"
 
@@ -111,9 +165,9 @@ def format_tool_call_draft(tool_calls: tuple[ToolCall, ...]) -> str:
     format_name = tool_calls[0].format
     if format_name == "qwen_xml":
         bodies = [_qwen_function(call) for call in tool_calls]
-        return ("</tool_call>\n<tool_call>\n").join(bodies)
+        return "\n" + ("</tool_call>\n<tool_call>\n").join(bodies)
     if format_name == "deepseek_dsml":
-        return "\n".join(_dsml_invoke(call) for call in tool_calls)
+        return "\n" + "\n".join(_dsml_invoke(call) for call in tool_calls)
     if format_name == "deepseek_v3":
         return "\n".join(_deepseek_v3_call(call) for call in tool_calls)
     if format_name == "pythonic":
@@ -125,6 +179,24 @@ def format_tool_call_draft(tool_calls: tuple[ToolCall, ...]) -> str:
         else [_json_call(call) for call in tool_calls]
     )
     return "\n" + _json(value)
+
+
+def default_tool_call_formatter_registry() -> ToolCallFormatterRegistry:
+    registry = ToolCallFormatterRegistry()
+    for name in (
+        "tagged_json",
+        "qwen_xml",
+        "deepseek_dsml",
+        "deepseek_v3",
+        "mistral_json",
+        "llama_json",
+        "pythonic",
+        "xlam_json",
+        "bare_json",
+        "structured",
+    ):
+        registry.register(name, format_tool_call_draft)
+    return registry
 
 
 def default_draft_boundary(tool_calls: tuple[ToolCall, ...]) -> DraftBoundary:

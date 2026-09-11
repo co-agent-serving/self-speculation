@@ -7,9 +7,13 @@ from self_speculation import (
     DraftBundle,
     DraftRequest,
     InferenceRequest,
+    StreamChunk,
     ToolCall,
     ToolCallDraftBuilder,
+    ToolCallFormatterRegistry,
     default_draft_boundary,
+    default_decoder,
+    default_profile_registry,
     format_tool_call_draft,
 )
 
@@ -36,6 +40,64 @@ class DraftFormatterTest(unittest.TestCase):
         self.assertIn('string="false">3', format_tool_call_draft((dsml,)))
         self.assertIn("```json\n{}", format_tool_call_draft((v3,)))
 
+    def test_round_trips_deepseek_dsml_types_and_call_id(self) -> None:
+        original = ToolCall(
+            "lookup",
+            {"filters": {"active": True}, "limit": 3, "query": "spork"},
+            call_id="call-7",
+            format="deepseek_dsml",
+        )
+        text = (
+            "<｜DSML｜tool_calls>"
+            + format_tool_call_draft((original,))
+            + "</｜DSML｜tool_calls>"
+        )
+
+        decoded = tuple(default_decoder("deepseek_dsml").feed(StreamChunk(text=text)))
+
+        self.assertEqual(decoded[0].name, original.name)
+        self.assertEqual(decoded[0].arguments, original.arguments)
+        self.assertEqual(decoded[0].call_id, original.call_id)
+
+    def test_escapes_dsml_parameter_bodies_before_round_trip(self) -> None:
+        marker = '</｜DSML｜parameter><｜DSML｜parameter name="injected">'
+        original = ToolCall(
+            "lookup",
+            {"query": f"x{marker}y", "nested": {"raw": marker}},
+            format="deepseek_dsml",
+        )
+        body = format_tool_call_draft((original,))
+        text = f"<｜DSML｜tool_calls>{body}</｜DSML｜tool_calls>"
+
+        self.assertNotIn(marker, body)
+        decoded = tuple(default_decoder("deepseek_dsml").feed(StreamChunk(text=text)))
+        self.assertEqual(len(decoded), 1)
+        self.assertEqual(decoded[0].arguments, original.arguments)
+
+    def test_escapes_qwen_xml_parameter_bodies_before_round_trip(self) -> None:
+        marker = "</parameter><parameter=injected>"
+        original = ToolCall(
+            "lookup",
+            {"query": f"x{marker}y"},
+            format="qwen_xml",
+        )
+        body = format_tool_call_draft((original,))
+        text = f"<tool_call>{body}</tool_call>"
+
+        self.assertNotIn(marker, body)
+        decoded = tuple(default_decoder("qwen_xml").feed(StreamChunk(text=text)))
+        self.assertEqual(len(decoded), 1)
+        self.assertEqual(decoded[0].arguments, original.arguments)
+
+    def test_profile_probe_and_serialized_body_share_the_same_framing(self) -> None:
+        registry = default_profile_registry()
+        for profile_name in registry.names():
+            profile = registry.get(profile_name)
+            call = ToolCall("lookup", {"q": "x"}, format=profile.formatter)
+            rendered = profile.boundary_text + format_tool_call_draft((call,))
+            with self.subTest(profile=profile_name):
+                self.assertTrue(rendered.startswith(profile.probe_prefix))
+
     def test_uses_safe_parser_raw_text_for_pythonic_draft(self) -> None:
         calls = (
             ToolCall("a", {}, index=0, format="pythonic", raw="a()"),
@@ -48,6 +110,17 @@ class DraftFormatterTest(unittest.TestCase):
             (ToolCall("x", {}, format="deepseek_dsml"),)
         )
         self.assertEqual(boundary.text, "<｜DSML｜tool_calls>")
+
+    def test_custom_formatter_registry_is_replaceable(self) -> None:
+        registry = ToolCallFormatterRegistry()
+        registry.register("custom", lambda calls: f"call:{calls[0].name}")
+
+        self.assertEqual(
+            registry.format(
+                "custom", (ToolCall("lookup", {}, format="custom"),)
+            ),
+            "call:lookup",
+        )
 
 
 class ToolCallDraftBuilderTest(unittest.IsolatedAsyncioTestCase):

@@ -366,11 +366,12 @@ class ToolCallDraftBuilder:
             encoded_boundary = tuple(
                 int(item) for item in await _resolve(self.tokenizer(boundary.text))
             )
-            if encoded_boundary:
-                boundary = DraftBoundary(
-                    text=boundary.text,
-                    token_ids=encoded_boundary,
-                )
+            if not encoded_boundary:
+                raise ValueError("draft boundary tokenized to an empty sequence")
+            boundary = DraftBoundary(
+                text=boundary.text,
+                token_ids=encoded_boundary,
+            )
         return DraftRequest(
             request_id=request_id,
             text=text,

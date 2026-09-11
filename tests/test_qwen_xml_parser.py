@@ -76,6 +76,29 @@ class QwenXmlParserTest(unittest.TestCase):
 
         self.assertEqual(tuple(decoder.feed(StreamChunk(text=malformed))), ())
 
+    def test_rejects_duplicate_or_empty_parameter_names(self) -> None:
+        duplicate = (
+            "<tool_call><function=x>"
+            "<parameter=a>1</parameter><parameter=a>2</parameter>"
+            "</function></tool_call>"
+        )
+        empty = (
+            "<tool_call><function=x>"
+            "<parameter=&#32;>1</parameter>"
+            "</function></tool_call>"
+        )
+
+        for malformed in (duplicate, empty):
+            with self.subTest(malformed=malformed):
+                self.assertEqual(
+                    tuple(
+                        default_decoder("qwen_xml").feed(
+                            StreamChunk(text=malformed)
+                        )
+                    ),
+                    (),
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,7 +12,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from .continuations import ContinuationPlanner
-from .decoding import default_decoder
+from .decoding import ParserRegistry, default_parser_registry
 from .drafts import (
     DraftBoundary,
     DraftBundle,
@@ -22,7 +22,9 @@ from .drafts import (
     DraftTokenizer,
     DraftVerificationOutcome,
     ToolCallDraftBuilder,
+    ToolCallFormatterRegistry,
     default_draft_boundary,
+    default_tool_call_formatter_registry,
     format_tool_call_draft,
 )
 from .engines import (
@@ -35,6 +37,12 @@ from .engines import (
 )
 from .forks import PrefixForkBuilder, PromptRenderer, render_fork_base
 from .models import InferenceRequest, StreamSnapshot, TokenLogprob, ToolCall
+from .protocols import (
+    ProfileRegistry,
+    ProfileResolution,
+    ProfileResolutionError,
+    default_profile_registry,
+)
 
 
 class ControlRequestClosedError(RuntimeError):
@@ -139,6 +147,10 @@ class CandidateBundleBuilder:
     max_candidates: int = 64
     max_draft_tokens: int = 28
     default_format: str = "tagged_json"
+    profile_registry: ProfileRegistry = field(default_factory=default_profile_registry)
+    formatter_registry: ToolCallFormatterRegistry = field(
+        default_factory=default_tool_call_formatter_registry
+    )
 
     def __post_init__(self) -> None:
         if self.max_candidates <= 0:
@@ -168,11 +180,26 @@ class CandidateBundleBuilder:
             ),
             self.max_draft_tokens,
         )
-        format_name = str(
-            payload.get("format") or self.default_format
-        ).strip()
+        model_payload = payload.get("model") or {}
+        if not isinstance(model_payload, Mapping):
+            raise ValueError("model must be an object")
+        model_name = str(model_payload.get("id") or "").strip() or None
+        requested_profile, profile_was_supplied = _requested_profile(payload)
+        resolution, format_name = _resolve_protocol(
+            self.profile_registry,
+            profile=requested_profile,
+            model_name=model_name,
+            format_name=payload.get("format"),
+            chat_template=_chat_template(payload),
+            default_format=self.default_format,
+        )
         if not format_name:
             raise ValueError("format must not be empty")
+        if resolution is not None and not resolution.profile.capabilities.d3:
+            raise ValueError(
+                f"tool-call profile {resolution.profile.profile_id!r} "
+                "does not declare D3 support"
+            )
         boundary_text_value = payload.get("boundary")
         boundary_text = (
             str(boundary_text_value)
@@ -181,6 +208,16 @@ class CandidateBundleBuilder:
         )
         if boundary_text == "":
             raise ValueError("boundary must not be empty")
+        if (
+            boundary_text is not None
+            and resolution is not None
+            and profile_was_supplied
+            and boundary_text != resolution.profile.boundary_text
+        ):
+            raise ValueError(
+                "boundary must match the selected tool-call profile: "
+                f"expected {resolution.profile.boundary_text!r}"
+            )
         prompt_token_count = (
             int(payload["prompt_token_count"])
             if payload.get("prompt_token_count") is not None
@@ -190,10 +227,16 @@ class CandidateBundleBuilder:
         def boundary(calls: tuple[ToolCall, ...]) -> DraftBoundary:
             if boundary_text is not None:
                 return DraftBoundary(text=boundary_text)
+            if resolution is not None:
+                return DraftBoundary(text=resolution.profile.boundary_text)
             return default_draft_boundary(calls)
 
         builder = ToolCallDraftBuilder(
-            formatter=format_tool_call_draft,
+            formatter=(
+                self.formatter_registry.formatter(format_name)
+                if resolution is not None
+                else format_tool_call_draft
+            ),
             tokenizer=self.tokenizer,
             boundary_resolver=boundary,
             max_draft_tokens=max_draft_tokens,
@@ -224,6 +267,11 @@ class CandidateBundleBuilder:
             metadata = {
                 "candidate_id": candidate_id,
                 "candidate_index": index,
+                **(
+                    {"profile": resolution.to_mapping()}
+                    if resolution is not None
+                    else {}
+                ),
                 "sources": _array(
                     raw_candidate.get("sources"), field="candidate.sources"
                 ),
@@ -247,7 +295,12 @@ class CandidateBundleBuilder:
             drafts=tuple(drafts),
             metadata={
                 "version": payload.get("version", 1),
-                "model": dict(payload.get("model") or {}),
+                "model": dict(model_payload),
+                **(
+                    {"profile": resolution.to_mapping()}
+                    if resolution is not None
+                    else {}
+                ),
             },
         )
 
@@ -265,6 +318,12 @@ class SnapshotForkRunner:
     continuation_planner: ContinuationPlanner = field(
         default_factory=ContinuationPlanner
     )
+    profile_registry: ProfileRegistry = field(default_factory=default_profile_registry)
+    parser_registry: ParserRegistry = field(default_factory=default_parser_registry)
+    formatter_registry: ToolCallFormatterRegistry = field(
+        default_factory=default_tool_call_formatter_registry
+    )
+    prompt_renderers: Mapping[str, PromptRenderer] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.max_draft_tokens <= 0:
@@ -302,11 +361,25 @@ class SnapshotForkRunner:
             field="snapshot.attempt",
             fallback=1,
         )
-        format_name = str(
-            options.get("draft_format") or self.default_format
-        ).strip()
+        requested_profile, _ = _requested_profile(options)
+        resolution, format_name = _resolve_protocol(
+            self.profile_registry,
+            profile=requested_profile,
+            model_name=actor_request.model,
+            format_name=options.get("draft_format"),
+            chat_template=_chat_template(payload),
+            default_format=self.default_format,
+        )
         if not format_name:
             raise ValueError("draft_format must not be empty")
+        if resolution is not None and (
+            not resolution.profile.capabilities.d1
+            or not resolution.profile.capabilities.d3
+        ):
+            raise ValueError(
+                f"tool-call profile {resolution.profile.profile_id!r} "
+                "does not support the D1-to-D3 fork path"
+            )
         forced_prefix_value = options.get("forced_prefix")
         forced_prefix = (
             str(forced_prefix_value) if forced_prefix_value is not None else None
@@ -322,15 +395,32 @@ class SnapshotForkRunner:
             raise ValueError(
                 f"engine {self.engine.name!r} does not expose token logprobs"
             )
+        profile_prompt_renderer = (
+            self.prompt_renderers.get(resolution.profile.prompt_renderer)
+            if resolution is not None
+            else None
+        )
+        if (
+            actor_request.prompt is None
+            and resolution is not None
+            and resolution.profile.prompt_renderer
+            not in {"configured_tools", "native_tools"}
+            and profile_prompt_renderer is None
+        ):
+            raise ValueError(
+                f"tool-call profile {resolution.profile.profile_id!r} requires "
+                f"prompt renderer {resolution.profile.prompt_renderer!r}"
+            )
         base_prompt = await render_fork_base(
             actor_request,
-            prompt_renderer=self.prompt_renderer,
+            prompt_renderer=profile_prompt_renderer or self.prompt_renderer,
         )
         continuation = self.continuation_planner.plan(
             base_prompt,
             snapshot,
             tool_format=format_name,
             forced_prefix=forced_prefix,
+            profile=resolution.profile if resolution is not None else None,
         )
         builder = PrefixForkBuilder(
             forced_prefix=continuation.forced_suffix,
@@ -352,8 +442,10 @@ class SnapshotForkRunner:
         )
         validate_request(self.engine, fork_request)
         fork_built_at = time.perf_counter()
-        decoder_name = str(options.get("decoder") or "auto")
-        decoder = default_decoder(
+        decoder_name = str(options.get("decoder") or "auto").strip()
+        if decoder_name == "auto" and resolution is not None:
+            decoder_name = resolution.profile.parser
+        decoder = self.parser_registry.decoder(
             decoder_name,
             initial_text=continuation.decoder_prefix,
         )
@@ -417,7 +509,11 @@ class SnapshotForkRunner:
             for call in decoded
         )
         draft_builder = ToolCallDraftBuilder(
-            formatter=format_tool_call_draft,
+            formatter=(
+                self.formatter_registry.formatter(format_name)
+                if resolution is not None
+                else format_tool_call_draft
+            ),
             tokenizer=self.tokenizer,
             boundary_resolver=lambda _: DraftBoundary(text=boundary_text),
             max_draft_tokens=min(
@@ -462,6 +558,11 @@ class SnapshotForkRunner:
                 "candidate_index": "self",
                 "sources": ("self-speculation",),
                 "fork_request_id": fork_request.request_id,
+                **(
+                    {"profile": resolution.to_mapping()}
+                    if resolution is not None
+                    else {}
+                ),
                 "fork": {
                     "build_ms": (fork_built_at - fork_started_at) * 1000,
                     "decode_ms": (fork_completed_at - fork_built_at) * 1000,
@@ -485,6 +586,11 @@ class SnapshotForkRunner:
                         ),
                     },
                     **(
+                        {"profile": resolution.to_mapping()}
+                        if resolution is not None
+                        else {}
+                    ),
+                    **(
                         {
                             "context_budget": {
                                 "prompt_tokens": context_budget.prompt_tokens,
@@ -498,6 +604,77 @@ class SnapshotForkRunner:
                 },
             },
         )
+
+
+def _resolve_protocol(
+    registry: ProfileRegistry,
+    *,
+    profile: Any,
+    model_name: str | None,
+    format_name: Any,
+    chat_template: str | None,
+    default_format: str,
+) -> tuple[ProfileResolution | None, str]:
+    """Resolve a Profile while preserving legacy custom-format extensions."""
+
+    profile_was_supplied = profile is not None
+    requested_profile = str(profile or "auto").strip().lower()
+    raw_format = str(format_name).strip().lower() if format_name is not None else None
+    if format_name is not None and not raw_format:
+        raise ValueError("tool-call format must not be empty")
+    requested_format = None if raw_format == "auto" else raw_format
+    try:
+        resolution = registry.resolve(
+            requested_profile,
+            model_name=model_name,
+            format_name=requested_format,
+            chat_template=chat_template,
+        )
+        return resolution, resolution.profile.formatter
+    except ProfileResolutionError:
+        if requested_profile != "auto":
+            raise
+        if profile_was_supplied:
+            raise ProfileResolutionError(
+                "tool-call profile 'auto' could not be inferred from model or "
+                "chat-template metadata; set actor_profile explicitly"
+            )
+        if requested_format:
+            return None, requested_format
+
+    fallback_format = default_format.strip().lower()
+    try:
+        resolution = registry.resolve(format_name=fallback_format)
+        return resolution, resolution.profile.formatter
+    except ProfileResolutionError:
+        return None, fallback_format
+
+
+def _requested_profile(payload: Mapping[str, Any]) -> tuple[str | None, bool]:
+    for field_name in ("actor_profile", "profile"):
+        if field_name not in payload:
+            continue
+        value = payload[field_name]
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{field_name} must be a non-empty string")
+        return value, True
+    return None, False
+
+
+def _chat_template(payload: Mapping[str, Any]) -> str | None:
+    model_payload = payload.get("model") or {}
+    if isinstance(model_payload, Mapping):
+        value = model_payload.get("chat_template")
+        if value is not None and str(value).strip():
+            return str(value)
+    context = payload.get("context") or {}
+    if isinstance(context, Mapping):
+        provider_payload = context.get("provider_payload") or {}
+        if isinstance(provider_payload, Mapping):
+            value = provider_payload.get("chat_template")
+            if value is not None and str(value).strip():
+                return str(value)
+    return None
 
 
 @dataclass(slots=True)
@@ -884,6 +1061,9 @@ def _draft_observation(draft: DraftRequest) -> dict[str, Any]:
     score = metadata.get("score")
     if isinstance(score, Mapping):
         observation["score"] = dict(score)
+    profile = metadata.get("profile")
+    if isinstance(profile, Mapping):
+        observation["profile"] = dict(profile)
     action_identities = _unique_metadata(
         tuple(
             identity

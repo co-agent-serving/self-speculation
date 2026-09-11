@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .drafts.formatters import tool_call_syntax
+from .drafts.formatters import ToolCallSyntax, tool_call_syntax
 from .models import StreamSnapshot
+from .protocols import ToolCallProfile
 
 
 class ContinuationFormatError(ValueError):
@@ -109,8 +110,17 @@ class ContinuationPlanner:
         *,
         tool_format: str,
         forced_prefix: str | None = None,
+        profile: ToolCallProfile | None = None,
     ) -> ForkContinuation:
-        syntax = tool_call_syntax(tool_format)
+        syntax = (
+            tool_call_syntax(tool_format)
+            if profile is None
+            else ToolCallSyntax(
+                boundary=profile.boundary_text,
+                probe_prefix=profile.probe_prefix,
+                close=profile.close_text,
+            )
+        )
         tool_prefix = (
             forced_prefix if forced_prefix is not None else syntax.probe_prefix
         )

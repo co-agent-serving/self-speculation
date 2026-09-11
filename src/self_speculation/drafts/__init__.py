@@ -18,7 +18,14 @@ from .callable import (
     DraftSubmitter,
     normalize_draft_receipt,
 )
-from .formatters import default_draft_boundary, format_tool_call_draft
+from .formatters import (
+    FormatterRegistrationError,
+    ToolCallFormatter,
+    ToolCallFormatterRegistry,
+    default_draft_boundary,
+    default_tool_call_formatter_registry,
+    format_tool_call_draft,
+)
 from .http import DraftFeedbackHTTPError, HTTPDraftFeedback, SporkHTTPDraftFeedback
 from .store import (
     BoundaryDraftFeedback,
@@ -46,11 +53,15 @@ __all__ = [
     "DraftTokenizer",
     "DraftVerificationOutcome",
     "DraftVerificationStep",
+    "FormatterRegistrationError",
     "DraftStoreSnapshot",
     "HTTPDraftFeedback",
     "SporkHTTPDraftFeedback",
     "ToolCallDraftBuilder",
+    "ToolCallFormatter",
+    "ToolCallFormatterRegistry",
     "default_draft_boundary",
+    "default_tool_call_formatter_registry",
     "format_tool_call_draft",
     "normalize_draft_receipt",
 ]

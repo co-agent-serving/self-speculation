@@ -169,11 +169,55 @@ controller = ForkController(
 )
 ```
 
+### Model protocol profiles
+
+A tool-call Profile binds the parser, Actor formatter, prompt-renderer strategy,
+probe prefix, boundary, and D1/D2/D3 declaration as one configuration unit.
+This avoids inferring a wire format from a model name at every call site. The
+built-in profiles are:
+
+| Profile | Parser / formatter | Intended Actor protocol |
+| --- | --- | --- |
+| `qwen3_tagged_json` | `tagged_json` | Qwen3 with SPORK/Hermes tagged JSON |
+| `qwen35_xml` | `qwen_xml` | Qwen3.5-Qwen3.9 native `tools=` XML |
+| `qwen35_tagged_json` | `tagged_json` | Qwen3.5-Qwen3.9 with the companion JSON prompt |
+| `deepseek_v4_dsml` | `deepseek_dsml` | DeepSeek V4 DSML |
+| `tagged_json` | `tagged_json` | Generic legacy tagged-JSON compatibility |
+
+```python
+from self_speculation import default_profile_registry
+
+profiles = default_profile_registry()
+resolution = profiles.resolve(
+    "auto",
+    model_name="Qwen/Qwen3.8-27B",
+)
+assert resolution.profile.profile_id == "qwen35_xml"
+```
+
+An explicit Profile always wins. Otherwise the resolver considers an explicit
+legacy format, chat-template markers, and model metadata. A supplied
+`actor_profile`, including `auto`, fails closed when it cannot be resolved;
+only legacy payloads that omit the field use the caller's legacy default.
+Applications can create
+a `ProfileRegistry` and register additional `ToolCallProfile` values without
+modifying the controller. `SnapshotForkRunner` accepts matching replaceable
+parser and formatter registries, plus a `prompt_renderers` mapping keyed by the
+Profile's renderer strategy, so a custom Profile does not require another core
+branch.
+
+The control plane receives provider-neutral tool calls and serializes them with
+the Actor Profile before tokenizing them with the Actor tokenizer. Candidate and
+fork payloads accept `actor_profile`; `format` / `draft_format` remain supported
+for older clients. Boundary token IDs are derived with the configured target
+tokenizer, and an empty tokenization is rejected before D3 registration.
+
 ### Qwen3.5 / Qwen3.8 protocol selection
 
 Qwen3.5-family checkpoints may switch their native chat template to XML tool
 calls when `tools=` is supplied. Use `qwen_xml` when the authoritative Actor
-request follows that native format. To reproduce SPORK's paper-aligned tagged
+request follows that native format, or select the `qwen35_xml` Profile. To
+reproduce SPORK's paper-aligned tagged
 JSON protocol instead, render the Actor request and every fork from the same raw
 prompt with `render_qwen_json_tool_prompt`; the helper copies the messages,
 places compact OpenAI tool schemas in the system instruction, and deliberately
@@ -190,11 +234,29 @@ prompt = render_qwen_json_tool_prompt(
 )
 ```
 
-Use the resulting prompt with the `tagged_json` decoder/formatter. Do not render
+Use the resulting prompt with `qwen35_tagged_json`. Do not render
 only the fork this way while the Actor uses native XML: their token prefixes
 would differ, preventing exact KV-cache reuse. `is_qwen35_family` recognizes
 Qwen3.5 through Qwen3.9 deployment aliases when a launcher needs an explicit
-family check. Boundary token IDs remain tokenizer-derived rather than hardcoded.
+family check. For chat-shaped fork requests, register this renderer under
+`qwen_json_tools` in `SnapshotForkRunner.prompt_renderers`; selection fails
+closed if it is missing. Raw-prompt requests already carry the authoritative
+rendering and do not need that callback. Boundary token IDs remain
+tokenizer-derived rather than hardcoded.
+
+### DeepSeek V4 DSML
+
+Select `deepseek_v4_dsml` for a DeepSeek V4 Actor whose chat template emits
+DSML. The Profile uses `<｜DSML｜tool_calls>` as its textual boundary and the
+`deepseek_dsml` incremental parser/formatter. It supports multiple invokes,
+typed and nested JSON parameters, either attribute order/quote style, optional
+call IDs, and rejects duplicate or structurally incomplete parameters. The
+textual marker is stable configuration; its token IDs must still be derived and
+verified using the exact served DeepSeek tokenizer. D3 additionally requires an
+engine adapter capable of target-token verification. The tested DeepSeek V4
+vLLM backport currently registers DSML candidates but does not inject them into
+target decoding; see the
+[compatibility issue description](docs/issues/deepseek-v4-d3-vllm-backport.md).
 
 ## D3 draft feedback
 

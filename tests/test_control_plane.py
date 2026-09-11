@@ -18,10 +18,17 @@ from self_speculation import (
     EngineCapabilities,
     EngineCacheReuseError,
     InferenceRequest,
+    ParserRegistry,
+    ProfileRegistry,
+    ProfileResolutionError,
     SelfSpeculationControlPlane,
     SnapshotForkRunner,
     StreamChunk,
     TokenLogprob,
+    ToolCall,
+    ToolCallFormatterRegistry,
+    ToolCallProfile,
+    ToolCallProtocolCapabilities,
     install_self_speculation_routes,
 )
 
@@ -134,6 +141,95 @@ class CandidateBundleBuilderTest(unittest.IsolatedAsyncioTestCase):
                 }
             )
 
+    async def test_explicit_actor_profile_controls_format_and_boundary(self) -> None:
+        builder = CandidateBundleBuilder(tokenizer=encode)
+        payload = candidate_payload()
+        payload["actor_profile"] = "qwen35_xml"
+
+        bundle = await builder.build(payload)
+
+        self.assertIn("<function=read>", bundle.drafts[0].text)
+        self.assertEqual(bundle.drafts[0].tool_calls[0].format, "qwen_xml")
+        self.assertEqual(bundle.drafts[0].boundary.text, "<tool_call>")
+        self.assertEqual(
+            bundle.metadata["profile"]["profile"]["id"], "qwen35_xml"
+        )
+
+    async def test_model_auto_resolves_deepseek_v4_dsml(self) -> None:
+        builder = CandidateBundleBuilder(tokenizer=encode)
+        payload = candidate_payload()
+        payload.pop("format")
+        payload.pop("boundary")
+        payload["model"] = {"id": "deepseek-ai/DeepSeek-V4"}
+
+        bundle = await builder.build(payload)
+
+        draft = bundle.drafts[0]
+        self.assertIn('<｜DSML｜invoke name="read">', draft.text)
+        self.assertEqual(draft.boundary.text, "<｜DSML｜tool_calls>")
+        self.assertEqual(
+            bundle.metadata["profile"]["profile"]["id"],
+            "deepseek_v4_dsml",
+        )
+
+        payload["format"] = "auto"
+        auto_bundle = await builder.build(payload)
+        self.assertEqual(
+            auto_bundle.metadata["profile"]["profile"]["id"],
+            "deepseek_v4_dsml",
+        )
+
+    async def test_explicit_auto_fails_closed_for_an_unknown_model(self) -> None:
+        builder = CandidateBundleBuilder(tokenizer=encode)
+        payload = candidate_payload()
+        payload.pop("format")
+        payload.pop("boundary")
+        payload["actor_profile"] = "auto"
+        payload["model"] = {"id": "unknown/model"}
+
+        with self.assertRaisesRegex(ProfileResolutionError, "could not be inferred"):
+            await builder.build(payload)
+
+    async def test_legacy_payload_without_profile_keeps_tagged_json_default(self) -> None:
+        builder = CandidateBundleBuilder(tokenizer=encode)
+        payload = candidate_payload()
+        payload.pop("format")
+        payload.pop("boundary")
+        payload["model"] = {"id": "unknown/model"}
+
+        bundle = await builder.build(payload)
+
+        self.assertEqual(bundle.drafts[0].tool_calls[0].format, "tagged_json")
+        self.assertEqual(bundle.metadata["profile"]["source"], "format")
+
+    async def test_profile_boundary_is_strict_but_legacy_override_survives(self) -> None:
+        builder = CandidateBundleBuilder(tokenizer=encode)
+        legacy = candidate_payload()
+        legacy["boundary"] = "<custom_tool_call>"
+        bundle = await builder.build(legacy)
+        self.assertEqual(bundle.drafts[0].boundary.text, "<custom_tool_call>")
+
+        explicit = {**legacy, "actor_profile": "qwen35_xml"}
+        with self.assertRaisesRegex(ValueError, "selected tool-call profile"):
+            await builder.build(explicit)
+
+        inferred = candidate_payload()
+        inferred["actor_profile"] = "auto"
+        inferred["model"] = {"id": "Qwen/Qwen3.8-27B"}
+        inferred["boundary"] = "<custom_tool_call>"
+        with self.assertRaisesRegex(ValueError, "selected tool-call profile"):
+            await builder.build(inferred)
+
+    async def test_explicit_auto_does_not_fall_back_to_a_custom_legacy_format(self) -> None:
+        builder = CandidateBundleBuilder(tokenizer=encode)
+        payload = candidate_payload()
+        payload["actor_profile"] = "auto"
+        payload["model"] = {"id": "unknown/model"}
+        payload["format"] = "custom_format"
+
+        with self.assertRaisesRegex(ProfileResolutionError, "could not be inferred"):
+            await builder.build(payload)
+
 
 class RecordingBundleFeedback:
     name = "recording-bundles"
@@ -211,6 +307,44 @@ class AgreeingForkEngine(ForkEngine):
             text='read","arguments":{"path":"in.txt"}}</tool_call>',
             usage={"cache_read_tokens": 16},
         )
+
+
+class QwenXmlForkEngine(ForkEngine):
+    async def stream(
+        self, request: InferenceRequest
+    ) -> AsyncIterator[StreamChunk]:
+        self.requests.append(request)
+        yield StreamChunk(
+            text=(
+                "write>\n<parameter=path>\nout.txt\n</parameter>"
+                "\n</function>\n</tool_call>"
+            ),
+            usage={
+                "prompt_tokens": len(request.prompt or ""),
+                "cache_read_tokens": 16,
+            },
+        )
+
+
+class CustomProfileForkEngine(ForkEngine):
+    async def stream(
+        self, request: InferenceRequest
+    ) -> AsyncIterator[StreamChunk]:
+        self.requests.append(request)
+        yield StreamChunk(
+            text="lookup;",
+            usage={"cache_read_tokens": 4},
+        )
+
+
+class CustomProfileParser:
+    name = "custom_call"
+
+    def parse(self, text: str):
+        prefix = "[[CALL]]name="
+        if not text.startswith(prefix) or not text.endswith(";"):
+            return ()
+        return (ToolCall(text[len(prefix) : -1], {}, format=self.name),)
 
 
 class ParallelForkEngine(ForkEngine):
@@ -374,6 +508,132 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
 
         await plane.clear("actor-request")
         self.assertEqual(feedback.cleared, ["actor-request"])
+
+    async def test_explicit_qwen_xml_profile_drives_fork_parser_and_prefix(self) -> None:
+        engine = QwenXmlForkEngine()
+        runner = SnapshotForkRunner(engine, encode, max_draft_tokens=64)
+        payload = fork_payload()
+        payload["options"].update(
+            {"actor_profile": "qwen35_xml", "decoder": "auto"}
+        )
+
+        draft = await runner.run(payload)
+
+        self.assertTrue(
+            (engine.requests[0].prompt or "").endswith(
+                "<tool_call>\n<function="
+            )
+        )
+        self.assertEqual(draft.tool_calls[0].format, "qwen_xml")
+        self.assertIn("<function=write>", draft.text)
+        self.assertEqual(
+            draft.metadata["profile"]["profile"]["id"], "qwen35_xml"
+        )
+
+    async def test_qwen_tagged_json_profile_uses_its_registered_renderer(self) -> None:
+        engine = ForkEngine()
+        runner = SnapshotForkRunner(
+            engine,
+            encode,
+            max_draft_tokens=64,
+            prompt_renderers={"qwen_json_tools": lambda _: "QWEN-JSON-PROMPT"},
+        )
+        payload = fork_payload()
+        payload["model"] = {"id": "Qwen/Qwen3.8-27B"}
+        payload["context"]["provider_payload"] = {
+            "model": "Qwen/Qwen3.8-27B",
+            "messages": [{"role": "user", "content": "read a file"}],
+            "tools": [{"type": "function", "function": {"name": "read"}}],
+        }
+        payload["options"] = {
+            **payload["options"],
+            "actor_profile": "qwen35_tagged_json",
+            "decoder": "auto",
+        }
+        payload["options"].pop("draft_format")
+        payload["options"].pop("draft_boundary")
+
+        draft = await runner.run(payload)
+
+        self.assertTrue(
+            (engine.requests[0].prompt or "").startswith("QWEN-JSON-PROMPTobserved")
+        )
+        self.assertTrue(
+            (engine.requests[0].prompt or "").endswith(
+                '<tool_call>\n{"name":"'
+            )
+        )
+        self.assertEqual(draft.tool_calls[0].format, "tagged_json")
+        self.assertTrue(draft.text.startswith('\n{"name":"write"'))
+
+    async def test_qwen_tagged_json_chat_fails_without_its_renderer(self) -> None:
+        runner = SnapshotForkRunner(
+            ForkEngine(),
+            encode,
+            prompt_renderer=lambda _: "NATIVE-TOOL-PROMPT",
+        )
+        payload = fork_payload()
+        payload["model"] = {"id": "Qwen/Qwen3.8-27B"}
+        payload["context"]["provider_payload"] = {
+            "model": "Qwen/Qwen3.8-27B",
+            "messages": [{"role": "user", "content": "read a file"}],
+        }
+        payload["options"] = {
+            **payload["options"],
+            "actor_profile": "qwen35_tagged_json",
+        }
+        payload["options"].pop("draft_format")
+        payload["options"].pop("draft_boundary")
+
+        with self.assertRaisesRegex(ValueError, "requires prompt renderer"):
+            await runner.run(payload)
+
+    async def test_custom_profile_uses_injected_parser_formatter_and_syntax(self) -> None:
+        profiles = ProfileRegistry()
+        profiles.register(
+            ToolCallProfile(
+                profile_id="custom_call",
+                parser="custom_call",
+                formatter="custom_call",
+                prompt_renderer="custom",
+                boundary_text="[[CALL]]",
+                probe_prefix="[[CALL]]name=",
+                capabilities=ToolCallProtocolCapabilities(d3=True),
+            )
+        )
+        parsers = ParserRegistry()
+        parsers.register("custom_call", CustomProfileParser)
+        formatters = ToolCallFormatterRegistry()
+        formatters.register(
+            "custom_call", lambda calls: f"name={calls[0].name};"
+        )
+        engine = CustomProfileForkEngine()
+        runner = SnapshotForkRunner(
+            engine,
+            encode,
+            profile_registry=profiles,
+            parser_registry=parsers,
+            formatter_registry=formatters,
+            prompt_renderers={"custom": lambda _: "CUSTOM-PROMPT"},
+        )
+        payload = fork_payload()
+        payload["options"].update(
+            {"actor_profile": "custom_call", "decoder": "auto"}
+        )
+        payload["options"].pop("draft_boundary")
+
+        draft = await runner.run(payload)
+
+        self.assertTrue(
+            (engine.requests[0].prompt or "").startswith(
+                "CUSTOM-PROMPTobserved"
+            )
+        )
+        self.assertTrue(
+            (engine.requests[0].prompt or "").endswith("[[CALL]]name=")
+        )
+        self.assertEqual(draft.text, "name=lookup;")
+        self.assertEqual(draft.boundary.text, "[[CALL]]")
 
     async def test_rejects_a_declared_cache_that_did_not_hit(self) -> None:
         runner = SnapshotForkRunner(CacheMissForkEngine(), encode)
