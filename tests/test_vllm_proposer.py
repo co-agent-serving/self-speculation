@@ -515,6 +515,35 @@ class VLLMHTTPRoutesTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.json()["worker_results"][0]["active_requests"], 1)
         await client.aclose()
 
+    def test_overlays_boundary_drafts_onto_native_mtp_drafter(self) -> None:
+        import numpy as np
+
+        class FakeMtpRunner:
+            def __init__(self) -> None:
+                self.drafter = SimpleNamespace(num_speculative_tokens=3)
+                self.input_batch = SimpleNamespace(
+                    req_ids=["main", "other"],
+                    num_tokens_no_spec=[3, 3],
+                    token_ids_cpu=np.asarray([[90, 91, 10, 0, 0], [90, 91, 5, 0, 0]], dtype=np.int64),
+                )
+                self.requests = {"main": SimpleNamespace(prompt_token_ids=[90, 91])}
+
+            def propose_draft_token_ids(self) -> np.ndarray:
+                return np.asarray([[1, 2, 3], [4, 5, 6]], dtype=np.int64)
+
+        class Worker:
+            pass
+
+        worker = Worker()
+        worker.model_runner = FakeMtpRunner()
+        install_vllm_worker_rpc(Worker)
+        reg = worker.self_speculation_register_draft_bundle("main", [[20, 21, 22, 23]], [[10]], None, None)
+        self.assertTrue(reg["registered"])
+        drafts = worker.model_runner.propose_draft_token_ids()
+        self.assertEqual(drafts.tolist(), [[20, 21, 22], [4, 5, 6]])
+        cleared = worker.self_speculation_clear_draft("main")
+        self.assertTrue(cleared["removed"])
+
 
 if __name__ == "__main__":
     unittest.main()

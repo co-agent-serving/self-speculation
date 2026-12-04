@@ -18,22 +18,49 @@ from .base import (
 BoundaryTokenizer = Callable[[str], Sequence[int]]
 
 
-def _last_subsequence(sequence: Sequence[int], needle: Sequence[int]) -> int | None:
-    if not needle or len(needle) > len(sequence):
+def _last_subsequence(
+    sequence: Sequence[int],
+    needle: Sequence[int],
+    *,
+    start: int = 0,
+    end: int | None = None,
+) -> int | None:
+    needle_len = len(needle)
+    stop = len(sequence) if end is None else end
+    if not needle_len or stop - start < needle_len:
         return None
-    for index in range(len(sequence) - len(needle), -1, -1):
-        if tuple(sequence[index : index + len(needle)]) == tuple(needle):
+    if needle_len == 1:
+        target = needle[0]
+        for index in range(stop - 1, start - 1, -1):
+            if int(sequence[index]) == target:
+                return index
+        return None
+    last_target = needle[-1]
+    last_offset = needle_len - 1
+    for index in range(stop - needle_len, start - 1, -1):
+        if int(sequence[index + last_offset]) != last_target:
+            continue
+        matched = True
+        for offset in range(last_offset):
+            if int(sequence[index + offset]) != needle[offset]:
+                matched = False
+                break
+        if matched:
             return index
     return None
 
 
-def _common_prefix_length(left: Sequence[int], right: Sequence[int]) -> int:
-    length = 0
-    for left_token, right_token in zip(left, right):
-        if left_token != right_token:
-            break
-        length += 1
-    return length
+def _common_prefix_slice(
+    sequence: Sequence[int],
+    start: int,
+    length: int,
+    candidate: tuple[int, ...],
+) -> int:
+    limit = min(length, len(candidate))
+    matched = 0
+    while matched < limit and int(sequence[start + matched]) == candidate[matched]:
+        matched += 1
+    return matched
 
 
 def _metadata_strings(value: object) -> tuple[str, ...]:
@@ -94,11 +121,20 @@ class _PendingProposal:
 
 
 @dataclass(slots=True)
+class _BoundaryScanState:
+    scanned_length: int = 0
+    last_boundary_abs: int = -1
+
+
+@dataclass(slots=True)
 class _RequestDraft:
     candidates: tuple[_CandidateDraft, ...]
     last_offer_sequence_length: int | None = None
     pending: _PendingProposal | None = None
     verification_steps: list[DraftVerificationStep] = field(default_factory=list)
+    boundary_scans: dict[tuple[int, tuple[int, ...]], _BoundaryScanState] = field(
+        default_factory=dict
+    )
 
 
 class BoundaryDraftStore:
@@ -139,6 +175,10 @@ class BoundaryDraftStore:
         self._accepted_draft_tokens = 0
         self._rejected_draft_tokens = 0
 
+    @property
+    def has_active_requests(self) -> bool:
+        return bool(self._requests)
+
     @staticmethod
     def _request(
         candidates: tuple[_CandidateDraft, ...],
@@ -155,6 +195,9 @@ class BoundaryDraftStore:
             pending=previous.pending if previous is not None else None,
             verification_steps=(
                 list(previous.verification_steps) if previous is not None else []
+            ),
+            boundary_scans=(
+                dict(previous.boundary_scans) if previous is not None else {}
             ),
         )
 
@@ -181,7 +224,7 @@ class BoundaryDraftStore:
             raise ValueError(
                 "engine-side draft feedback requires prompt_token_count"
             )
-        token_ids = tuple(draft.token_ids[: self.max_draft_tokens])
+        token_ids = tuple(int(token) for token in draft.token_ids)
         candidate_id_value = draft.metadata.get("candidate_id")
         candidate_id = (
             str(candidate_id_value).strip()
@@ -255,6 +298,47 @@ class BoundaryDraftStore:
             },
         )
 
+    @staticmethod
+    def _find_boundary_abs(
+        state: _RequestDraft,
+        sequence_token_ids: Sequence[int],
+        sequence_length: int,
+        prompt_token_count: int,
+        boundary_token_ids: tuple[int, ...],
+    ) -> int | None:
+        prompt_start = min(prompt_token_count, sequence_length)
+        if sequence_length - prompt_start < len(boundary_token_ids):
+            return None
+        key = (prompt_token_count, boundary_token_ids)
+        scan = state.boundary_scans.get(key)
+        if scan is None or sequence_length < scan.scanned_length:
+            found = _last_subsequence(
+                sequence_token_ids,
+                boundary_token_ids,
+                start=prompt_start,
+                end=sequence_length,
+            )
+            state.boundary_scans[key] = _BoundaryScanState(
+                scanned_length=sequence_length,
+                last_boundary_abs=-1 if found is None else found,
+            )
+            return found
+        if sequence_length > scan.scanned_length:
+            search_start = max(
+                prompt_start,
+                scan.scanned_length - len(boundary_token_ids) + 1,
+            )
+            newer = _last_subsequence(
+                sequence_token_ids,
+                boundary_token_ids,
+                start=search_start,
+                end=sequence_length,
+            )
+            if newer is not None:
+                scan.last_boundary_abs = newer
+            scan.scanned_length = sequence_length
+        return scan.last_boundary_abs if scan.last_boundary_abs >= prompt_start else None
+
     def offer(
         self,
         request_id: str,
@@ -269,6 +353,8 @@ class BoundaryDraftStore:
             raise ValueError("sequence_length is outside sequence_token_ids")
         if max_tokens is not None and max_tokens <= 0:
             raise ValueError("max_tokens must be positive")
+        if not self._requests:
+            return None
 
         with self._lock:
             state = self._requests.get(request_id)
@@ -281,30 +367,36 @@ class BoundaryDraftStore:
             )
             if state.last_offer_sequence_length == sequence_length:
                 return None
+            limit = min(max_tokens or self.max_draft_tokens, self.max_draft_tokens)
             for candidate_index, candidate in enumerate(state.candidates):
                 if candidate.fired:
                     continue
-                generated = tuple(
-                    int(token)
-                    for token in sequence_token_ids[
-                        min(candidate.prompt_token_count, sequence_length) : sequence_length
-                    ]
+                boundary_abs = self._find_boundary_abs(
+                    state,
+                    sequence_token_ids,
+                    sequence_length,
+                    candidate.prompt_token_count,
+                    candidate.boundary_token_ids,
                 )
-                boundary_index = _last_subsequence(
-                    generated, candidate.boundary_token_ids
-                )
-                if boundary_index is None:
+                if boundary_abs is None:
                     continue
 
-                body_start = boundary_index + len(candidate.boundary_token_ids)
-                generated_body = generated[body_start:]
-                if len(generated_body) > self.inject_window:
+                prompt_start = min(candidate.prompt_token_count, sequence_length)
+                boundary_index = boundary_abs - prompt_start
+                body_start = boundary_abs + len(candidate.boundary_token_ids)
+                generated_body_len = sequence_length - body_start
+                if generated_body_len > self.inject_window:
                     candidate.fired = True
                     self._stale_drafts += 1
                     continue
 
-                common = _common_prefix_length(generated_body, candidate.token_ids)
-                if common != len(generated_body):
+                common = _common_prefix_slice(
+                    sequence_token_ids,
+                    body_start,
+                    generated_body_len,
+                    candidate.token_ids,
+                )
+                if common != generated_body_len:
                     candidate.fired = True
                     self._divergent_drafts += 1
                     continue
@@ -313,9 +405,9 @@ class BoundaryDraftStore:
                 if not remaining:
                     candidate.fired = True
                     continue
-                limit = min(max_tokens or self.max_draft_tokens, self.max_draft_tokens)
                 proposed = remaining[:limit]
-                candidate.fired = True
+                if common + len(proposed) >= len(candidate.token_ids):
+                    candidate.fired = True
                 state.last_offer_sequence_length = sequence_length
                 state.pending = _PendingProposal(
                     token_ids=tuple(proposed),
@@ -333,7 +425,7 @@ class BoundaryDraftStore:
                     request_id=request_id,
                     token_ids=proposed,
                     skipped_prefix_tokens=common,
-                    generated_body_tokens=len(generated_body),
+                    generated_body_tokens=generated_body_len,
                     boundary_index=boundary_index,
                     candidate_index=candidate_index,
                     candidate_count=len(state.candidates),
@@ -375,15 +467,15 @@ class BoundaryDraftStore:
         pending = state.pending
         if pending is None or sequence_length <= pending.sequence_length:
             return
-        emitted = tuple(
-            int(token)
-            for token in sequence_token_ids[
-                pending.sequence_length : sequence_length
-            ]
-        )
+        emitted_len = sequence_length - pending.sequence_length
         self._resolve_pending(
             state,
-            _common_prefix_length(pending.token_ids, emitted),
+            _common_prefix_slice(
+                sequence_token_ids,
+                pending.sequence_length,
+                emitted_len,
+                pending.token_ids,
+            ),
         )
 
     def observe_acceptance(

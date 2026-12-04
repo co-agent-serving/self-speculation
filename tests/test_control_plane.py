@@ -835,6 +835,114 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
             expect_verification(len(proposal.token_ids), accepted, "external"),
         )
 
+    async def test_qwen4_profile_coerces_typed_xml_args_and_caches_base_prompt(self) -> None:
+        class TypedQwenXmlEngine(ForkEngine):
+            capabilities = EngineCapabilities(
+                prompt=True,
+                logprobs=True,
+                prefix_cache=True,
+                cache_read_reporting=True,
+                max_context_tokens=256,
+            )
+
+            async def stream(self, request: InferenceRequest) -> AsyncIterator[StreamChunk]:
+                self.requests.append(request)
+                yield StreamChunk(
+                    text="read>\n<parameter=path>\nfoo.py\n</parameter>\n<parameter=offset>\n10\n</parameter>\n<parameter=limit>\n50\n</parameter>\n</function>\n</tool_call>",
+                    usage={"prompt_tokens": 20, "cache_read_tokens": 16},
+                )
+
+        renders = 0
+
+        def render_prompt(_req: InferenceRequest) -> str:
+            nonlocal renders
+            renders += 1
+            return "<|im_start|>assistant\n<think>"
+
+        engine = TypedQwenXmlEngine()
+        runner = SnapshotForkRunner(
+            engine,
+            encode,
+            prompt_renderer=render_prompt,
+            max_draft_tokens=64,
+        )
+        payload = {
+            "request_id": "qwen4-req",
+            "model": {"id": "Qwen/Qwen4-35B-A3B-FP8"},
+            "context": {
+                "provider_payload": {
+                    "model": "Qwen/Qwen4-35B-A3B-FP8",
+                    "messages": [{"role": "user", "content": "read foo.py"}],
+                    "tools": [{
+                        "type": "function",
+                        "function": {
+                            "name": "read",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {
+                                    "path": {"type": "string"},
+                                    "offset": {"type": "integer"},
+                                    "limit": {"type": "integer"},
+                                },
+                            },
+                        },
+                    }],
+                }
+            },
+            "snapshot": {"generated_text": "think", "reasoning": "think", "attempt": 1},
+            "options": {"actor_profile": "auto"},
+        }
+        first = await runner.run(payload)
+        second = await runner.run({**payload, "snapshot": {"generated_text": "think more", "reasoning": "think more", "attempt": 2}})
+        self.assertEqual(renders, 1)
+        self.assertEqual(first.tool_calls[0].arguments, {"path": "foo.py", "offset": 10, "limit": 50})
+        self.assertEqual(second.metadata["profile"]["profile"]["id"], "qwen4_xml")
+        self.assertEqual(
+            engine.requests[0].prompt,
+            "<|im_start|>assistant\n<think>think</think><tool_call>\n<function=",
+        )
+        runner.evict_cached_base("qwen4-req")
+
+    async def test_clear_cancels_inflight_fork_and_exposes_capabilities(self) -> None:
+        cancelled = asyncio.Event()
+
+        class CancellingEngine(ForkEngine):
+            def __init__(self) -> None:
+                super().__init__()
+                self.started = asyncio.Event()
+
+            async def stream(self, request: InferenceRequest) -> AsyncIterator[StreamChunk]:
+                self.started.set()
+                try:
+                    await asyncio.Future()
+                except asyncio.CancelledError:
+                    cancelled.set()
+                    raise
+                yield StreamChunk()
+
+        engine = CancellingEngine()
+        plane = SelfSpeculationControlPlane(
+            RecordingBundleFeedback(),
+            CandidateBundleBuilder(tokenizer=encode),
+            fork_runner=SnapshotForkRunner(engine, encode),
+        )
+        fork = asyncio.create_task(plane.fork(fork_payload()))
+        await engine.started.wait()
+        await plane.clear("actor-request")
+        await asyncio.wait_for(cancelled.wait(), timeout=1.0)
+        with self.assertRaises(ControlRequestClosedError):
+            await fork
+
+        app = FastAPI()
+        install_self_speculation_routes(app, plane)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://control") as client:
+            caps = await client.get("/self-speculation/capabilities")
+        self.assertEqual(caps.status_code, 200)
+        self.assertEqual(
+            caps.json()["capabilities"],
+            {"fork": True, "candidates": True, "logprobs": True, "provider": False},
+        )
+
 
 def candidate_payload():
     return {

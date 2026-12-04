@@ -244,6 +244,22 @@ class BoundaryDraftStoreTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "sequence_length"):
             store.offer("text", [1], sequence_length=2)
 
+    def test_continues_long_draft_across_multiple_verification_steps(self) -> None:
+        store = BoundaryDraftStore(max_draft_tokens=3)
+        register(store, draft("multi", tokens=(20, 21, 22, 23, 24, 25), boundary=(10,), prompt_tokens=2))
+
+        step1 = store.offer("multi", [90, 91, 10])
+        step2 = store.offer("multi", [90, 91, 10, 20, 21, 22, 23])
+        step3 = store.offer("multi", [90, 91, 10, 20, 21, 22, 23, 24, 25])
+
+        self.assertEqual(step1.token_ids if step1 else (), (20, 21, 22))
+        self.assertEqual(step2.token_ids if step2 else (), (24, 25))
+        self.assertIsNone(step3)
+        outcome = store.take_outcome("multi")
+        assert outcome is not None
+        self.assertEqual(outcome.accepted_tokens, 5)
+        self.assertEqual(len(outcome.steps), 2)
+
 
 class BoundaryDraftFeedbackTest(unittest.IsolatedAsyncioTestCase):
     async def test_exposes_store_as_async_feedback(self) -> None:

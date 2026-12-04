@@ -90,6 +90,32 @@ def _active_envelope(
     return None
 
 
+def _profile_envelope(
+    envelope: ReasoningEnvelope,
+    profile: ToolCallProfile | None,
+) -> ReasoningEnvelope:
+    if profile is None or envelope.name != "think_xml":
+        return envelope
+    metadata = profile.metadata
+    if (
+        "think_close_leading_newline" not in metadata
+        and "think_close_trailing" not in metadata
+    ):
+        return envelope
+    return ReasoningEnvelope(
+        name=envelope.name,
+        open=envelope.open,
+        close=envelope.close,
+        line_break_before_close=bool(
+            metadata.get(
+                "think_close_leading_newline",
+                envelope.line_break_before_close,
+            )
+        ),
+        trailing=str(metadata.get("think_close_trailing", envelope.trailing)),
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class ContinuationPlanner:
     """Compose a probe without crossing textual and structured CoT protocols.
@@ -148,7 +174,7 @@ class ContinuationPlanner:
                     "text envelope; use an engine-native fork that preserves its "
                     "structured or signed reasoning state"
                 )
-            transition = envelope.exit(snapshot.reasoning)
+            transition = _profile_envelope(envelope, profile).exit(snapshot.reasoning)
             if snapshot.content:
                 return ForkContinuation(
                     observed_text=(
@@ -172,7 +198,11 @@ class ContinuationPlanner:
 
         observed = snapshot.generated_text
         envelope = _active_envelope(base_prompt, observed, self.envelopes)
-        exit_text = envelope.exit(observed) if envelope is not None else ""
+        exit_text = (
+            _profile_envelope(envelope, profile).exit(observed)
+            if envelope is not None
+            else ""
+        )
         return ForkContinuation(
             observed_text=observed,
             forced_suffix=exit_text + tool_prefix,

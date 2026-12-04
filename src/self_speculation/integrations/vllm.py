@@ -29,6 +29,7 @@ from ..drafts import (
 
 _HOOK_MARKER = "_self_speculation_request_id_hook"
 _RPC_MARKER = "_self_speculation_worker_rpc"
+_OVERLAY_ATTR = "_self_speculation_boundary_overlay"
 REGISTER_DRAFT_BUNDLE_RPC = "self_speculation_register_draft_bundle"
 CLEAR_DRAFT_RPC = "self_speculation_clear_draft"
 DRAFT_STATUS_RPC = "self_speculation_draft_status"
@@ -44,12 +45,48 @@ class VLLMRequestNotActiveError(VLLMIntegrationError):
     """The control request arrived before vLLM admitted the main request."""
 
 
+def _inject_window_from_env() -> int:
+    try:
+        return int(os.environ.get("SELF_SPECULATION_INJECT_WINDOW", "200"))
+    except ValueError as error:
+        raise ValueError(
+            "SELF_SPECULATION_INJECT_WINDOW must be an integer"
+        ) from error
+
+
+def _runner_spec_token_limit(runner: Any) -> int:
+    for holder in (
+        getattr(getattr(runner, "vllm_config", None), "speculative_config", None),
+        getattr(runner, "speculative_config", None),
+        getattr(runner, "drafter", None),
+    ):
+        if holder is None:
+            continue
+        for attr in ("num_speculative_tokens", "k"):
+            value = getattr(holder, attr, None)
+            if isinstance(value, int) and value > 0:
+                return value
+    return 0
+
+
 def _worker_proposer(worker: Any) -> Any | None:
     runner = getattr(worker, "model_runner", None)
     proposer = getattr(runner, "drafter", None)
-    if proposer is None or not hasattr(proposer, "register_draft_bundle"):
+    if proposer is None:
         return None
-    return proposer
+    if hasattr(proposer, "register_draft_bundle"):
+        return proposer
+    overlay = getattr(runner, _OVERLAY_ATTR, None)
+    if overlay is not None:
+        return overlay
+    k = _runner_spec_token_limit(runner)
+    if k <= 0:
+        return None
+    overlay = VLLMBoundaryOverlay(num_speculative_tokens=k)
+    setattr(runner, _OVERLAY_ATTR, overlay)
+    if hasattr(type(runner), "propose_draft_token_ids"):
+        install_vllm_request_id_hook(type(runner))
+    return overlay
 
 
 def _worker_prompt_token_count(runner: Any, request_id: str) -> int:
@@ -417,6 +454,10 @@ def install_vllm_http_routes(
             "vLLM HTTP routes require: pip install 'self-speculation[server]'"
         ) from error
 
+    cached_client: Any = None
+    cached_feedback: VLLMCollectiveRPCDraftFeedback | None = None
+    cached_builder: CandidateBundleBuilder | None = None
+
     async def resolve_engine_client() -> Any:
         if engine_client_resolver is None:
             engine_client = getattr(app.state, "engine_client", None)
@@ -428,19 +469,42 @@ def install_vllm_http_routes(
             raise HTTPException(status_code=503, detail="vLLM engine client unavailable")
         return engine_client
 
-    async def feedback() -> VLLMCollectiveRPCDraftFeedback:
+    async def feedback_and_builder() -> tuple[
+        VLLMCollectiveRPCDraftFeedback, CandidateBundleBuilder
+    ]:
+        nonlocal cached_client, cached_feedback, cached_builder
         engine_client = await resolve_engine_client()
-        return VLLMCollectiveRPCDraftFeedback(engine_client, timeout=timeout)
+        if engine_client is not cached_client or cached_feedback is None or cached_builder is None:
+            cached_client = engine_client
+            cached_feedback = VLLMCollectiveRPCDraftFeedback(
+                engine_client, timeout=timeout
+            )
+            cached_builder = CandidateBundleBuilder(
+                tokenizer=lambda text, client=engine_client: _engine_token_ids(
+                    client, text
+                ),
+                max_candidates=max_candidate_count,
+                max_draft_tokens=max_candidate_draft_tokens,
+            )
+        return cached_feedback, cached_builder
+
+    async def feedback() -> VLLMCollectiveRPCDraftFeedback:
+        current_feedback, _ = await feedback_and_builder()
+        return current_feedback
 
     async def when_request_active(callback: Callable[[], Awaitable[Any]]) -> Any:
-        deadline = asyncio.get_running_loop().time() + registration_wait_timeout
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + registration_wait_timeout
+        delay = min(registration_retry_interval, 0.002)
         while True:
             try:
                 return await callback()
             except VLLMRequestNotActiveError:
-                if asyncio.get_running_loop().time() >= deadline:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
                     raise
-                await asyncio.sleep(registration_retry_interval)
+                await asyncio.sleep(min(delay, remaining))
+                delay = min(delay * 2.0, registration_retry_interval)
 
     def request_from_payload(payload: Mapping[str, Any]) -> DraftRequest:
         boundary_payload = payload.get("boundary")
@@ -508,16 +572,8 @@ def install_vllm_http_routes(
 
     async def submit_candidates(payload: dict[str, Any]) -> dict[str, Any]:
         try:
-            engine_client = await resolve_engine_client()
-            builder = CandidateBundleBuilder(
-                tokenizer=lambda text: _engine_token_ids(engine_client, text),
-                max_candidates=max_candidate_count,
-                max_draft_tokens=max_candidate_draft_tokens,
-            )
+            current_feedback, builder = await feedback_and_builder()
             bundle = await builder.build(payload)
-            current_feedback = VLLMCollectiveRPCDraftFeedback(
-                engine_client, timeout=timeout
-            )
             receipt = await when_request_active(
                 lambda: current_feedback.submit(bundle)
             )
@@ -554,10 +610,21 @@ def install_vllm_http_routes(
             raise HTTPException(status_code=503, detail=str(error)) from error
         return {"status": "ok", "worker_results": results}
 
+    async def capabilities() -> dict[str, Any]:
+        return {
+            "capabilities": {
+                "fork": False,
+                "candidates": True,
+                "logprobs": False,
+                "provider": False,
+            }
+        }
+
     add_api_route(prefix + "/draft-bundles", submit, methods=["POST"])
     add_api_route(prefix + "/candidates", submit_candidates, methods=["POST"])
     add_api_route(prefix + "/clear", clear, methods=["POST"])
     add_api_route(prefix + "/status", status, methods=["GET"])
+    add_api_route(prefix + "/capabilities", capabilities, methods=["GET"])
     setattr(state, marker, True)
     return True
 
@@ -622,48 +689,30 @@ def install_vllm_request_id_hook(runner_class: type[Any] | None = None) -> bool:
             if request_ids is None:
                 raise RuntimeError("vLLM input_batch.req_ids is unavailable")
             setter(tuple(str(request_id) for request_id in request_ids))
-        return original(runner, *args, **kwargs)
+        result = original(runner, *args, **kwargs)
+        overlay = getattr(runner, _OVERLAY_ATTR, None)
+        if overlay is not None and overlay.store.has_active_requests:
+            return overlay.apply(runner, result)
+        return result
 
     setattr(runner_class, "propose_draft_token_ids", with_request_ids)
     setattr(runner_class, _HOOK_MARKER, True)
     return True
 
 
-class VLLMBoundaryProposer:
-    """vLLM ``custom_class`` proposer backed by ``BoundaryDraftStore``.
+class _VLLMDraftState:
+    """Shared request-scoped BoundaryDraftStore bridge for vLLM proposers."""
 
-    Configure vLLM with this fully qualified class name and register drafts via
-    the worker RPC bridge. Rows without a matching registered draft return no
-    proposal, preserving ordinary target-model decoding.
-    """
-
-    def __init__(self, vllm_config: Any) -> None:
-        speculative_config = getattr(vllm_config, "speculative_config", None)
-        if speculative_config is None:
-            raise ValueError("vLLM speculative_config is required")
-        self.k = int(getattr(speculative_config, "num_speculative_tokens", 0))
+    def __init__(self, num_speculative_tokens: int) -> None:
+        self.k = int(num_speculative_tokens)
         if self.k <= 0:
             raise ValueError("vLLM num_speculative_tokens must be positive")
-        try:
-            inject_window = int(
-                os.environ.get("SELF_SPECULATION_INJECT_WINDOW", "200")
-            )
-        except ValueError as error:
-            raise ValueError(
-                "SELF_SPECULATION_INJECT_WINDOW must be an integer"
-            ) from error
         self.store = BoundaryDraftStore(
             max_draft_tokens=self.k,
-            inject_window=inject_window,
+            inject_window=_inject_window_from_env(),
         )
-        self._request_ids: tuple[str, ...] = ()
         self._alias_lock = threading.RLock()
         self._request_aliases: dict[str, str] = {}
-        install_vllm_request_id_hook()
-        install_vllm_worker_rpc()
-
-    def set_request_ids(self, request_ids: tuple[str, ...]) -> None:
-        self._request_ids = tuple(str(request_id) for request_id in request_ids)
 
     def register_draft_bundle(
         self,
@@ -741,6 +790,87 @@ class VLLMBoundaryProposer:
     def status(self) -> dict[str, Any]:
         return asdict(self.store.snapshot())
 
+
+class VLLMBoundaryOverlay(_VLLMDraftState):
+    """Overlay D3 boundary drafts onto a native vLLM drafter (such as MTP)."""
+
+    def apply(self, runner: Any, result: Any) -> Any:
+        if result is None or not self.store.has_active_requests:
+            return result
+        input_batch = getattr(runner, "input_batch", None)
+        request_ids = getattr(input_batch, "req_ids", None)
+        num_tokens_no_spec = getattr(input_batch, "num_tokens_no_spec", None)
+        token_ids_cpu = getattr(input_batch, "token_ids_cpu", None)
+        if (
+            request_ids is None
+            or num_tokens_no_spec is None
+            or token_ids_cpu is None
+        ):
+            return result
+        batch_size = len(request_ids)
+        if isinstance(result, list):
+            if len(result) != batch_size:
+                return result
+            updated: list[Any] | None = None
+            for index, request_id in enumerate(request_ids):
+                proposal = self.store.offer(
+                    str(request_id),
+                    token_ids_cpu[index],
+                    sequence_length=int(num_tokens_no_spec[index]),
+                    max_tokens=self.k,
+                )
+                if proposal is None:
+                    continue
+                if updated is None:
+                    updated = list(result)
+                updated[index] = list(proposal.token_ids)
+            return result if updated is None else updated
+        shape = getattr(result, "shape", None)
+        if shape is None or len(shape) != 2 or int(shape[0]) != batch_size:
+            return result
+        width = min(self.k, int(shape[1]))
+        if width <= 0:
+            return result
+        copied = None
+        for index, request_id in enumerate(request_ids):
+            proposal = self.store.offer(
+                str(request_id),
+                token_ids_cpu[index],
+                sequence_length=int(num_tokens_no_spec[index]),
+                max_tokens=width,
+            )
+            if proposal is None:
+                continue
+            if copied is None:
+                copied = result.clone() if hasattr(result, "clone") else result.copy()
+            tokens = proposal.token_ids
+            if hasattr(copied, "new_tensor"):
+                copied[index, : len(tokens)] = copied.new_tensor(tokens)
+            else:
+                copied[index, : len(tokens)] = tokens
+        return result if copied is None else copied
+
+
+class VLLMBoundaryProposer(_VLLMDraftState):
+    """vLLM ``custom_class`` proposer backed by ``BoundaryDraftStore``.
+
+    Configure vLLM with this fully qualified class name and register drafts via
+    the worker RPC bridge. Rows without a matching registered draft return no
+    proposal, preserving ordinary target-model decoding.
+    """
+
+    def __init__(self, vllm_config: Any) -> None:
+        speculative_config = getattr(vllm_config, "speculative_config", None)
+        if speculative_config is None:
+            raise ValueError("vLLM speculative_config is required")
+        super().__init__(int(getattr(speculative_config, "num_speculative_tokens", 0)))
+        self._request_ids: tuple[str, ...] = ()
+        install_vllm_request_id_hook()
+        install_vllm_worker_rpc()
+
+    def set_request_ids(self, request_ids: tuple[str, ...]) -> None:
+        self._request_ids = tuple(str(request_id) for request_id in request_ids)
+
     def propose(
         self,
         sampled_token_ids: list[list[int]],
@@ -750,7 +880,10 @@ class VLLMBoundaryProposer:
     ) -> list[list[int]]:
         del slot_mappings
         batch_size = len(sampled_token_ids)
-        if len(self._request_ids) != batch_size:
+        if (
+            not self.store.has_active_requests
+            or len(self._request_ids) != batch_size
+        ):
             return [[] for _ in range(batch_size)]
 
         proposals: list[list[int]] = []

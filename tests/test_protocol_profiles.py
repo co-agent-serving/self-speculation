@@ -24,6 +24,10 @@ class ProfileRegistryTest(unittest.TestCase):
             "qwen35_xml",
         )
         self.assertEqual(
+            registry.resolve(model_name="Qwen/Qwen4-35B-A3B-FP8").profile.profile_id,
+            "qwen4_xml",
+        )
+        self.assertEqual(
             registry.resolve(
                 model_name="Qwen/Qwen3.8-27B",
                 format_name="tagged_json",

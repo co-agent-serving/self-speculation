@@ -160,7 +160,7 @@ def _prepare_draft_tokens(
         store.register_bundle(
             _control_bundle(payload, prompt_token_count=len(request.origin_input_ids))
         )
-    if store.snapshot().active_requests == 0:
+    if not store.has_active_requests:
         return original_result
     draft_token_num = int(worker.draft_token_num)
 

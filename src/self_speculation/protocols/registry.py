@@ -135,6 +135,25 @@ def default_profile_registry() -> ProfileRegistry:
     d3 = ToolCallProtocolCapabilities(d1=True, d2=True, d3=True)
     registry.register(
         ToolCallProfile(
+            profile_id="qwen4_xml",
+            aliases=("qwen4",),
+            parser="qwen_xml",
+            formatter="qwen_xml",
+            prompt_renderer="native_tools",
+            boundary_text="<tool_call>",
+            probe_prefix="<tool_call>\n<function=",
+            close_text="</tool_call>",
+            model_patterns=(r"(?:^|[/_.-])qwen4(?:\b|[-_./])",),
+            capabilities=d3,
+            metadata={
+                "family": "qwen4",
+                "think_close_leading_newline": False,
+                "think_close_trailing": "",
+            },
+        )
+    )
+    registry.register(
+        ToolCallProfile(
             profile_id="qwen35_xml",
             aliases=("qwen3.5_xml", "qwen_xml"),
             parser="qwen_xml",

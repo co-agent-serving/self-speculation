@@ -305,6 +305,116 @@ class CandidateBundleBuilder:
         )
 
 
+def _schema_type(schema: Any) -> str | None:
+    if not isinstance(schema, Mapping):
+        return None
+    direct = schema.get("type")
+    if isinstance(direct, str):
+        return direct.lower()
+    if isinstance(direct, list):
+        return next(
+            (str(item).lower() for item in direct if item != "null"),
+            "null",
+        )
+    for union_key in ("anyOf", "oneOf"):
+        choices = schema.get(union_key)
+        if isinstance(choices, list):
+            types = [_schema_type(choice) for choice in choices]
+            return next((item for item in types if item and item != "null"), None)
+    if "properties" in schema:
+        return "object"
+    if "items" in schema:
+        return "array"
+    return None
+
+
+def _coerce_xml_value(raw: Any, schema: Any) -> Any:
+    if not isinstance(raw, str):
+        return raw
+    kind = _schema_type(schema)
+    if kind is None or kind == "string":
+        return raw
+    try:
+        value = json.loads(raw)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return raw
+    if kind == "integer":
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+        if isinstance(value, float) and value.is_integer():
+            return int(value)
+        return raw
+    if kind == "number":
+        return (
+            value
+            if isinstance(value, (int, float)) and not isinstance(value, bool)
+            else raw
+        )
+    if kind == "boolean":
+        return value if isinstance(value, bool) else raw
+    if kind == "object":
+        return value if isinstance(value, dict) else raw
+    if kind == "array":
+        return value if isinstance(value, list) else raw
+    if kind == "null":
+        return None if value is None else raw
+    return raw
+
+
+def _tool_parameter_schemas(
+    tools: tuple[Mapping[str, Any], ...],
+) -> dict[str, Mapping[str, Any]]:
+    schemas: dict[str, Mapping[str, Any]] = {}
+    for tool in tools:
+        if not isinstance(tool, Mapping):
+            continue
+        function = tool.get("function") if tool.get("type") == "function" else tool
+        if not isinstance(function, Mapping):
+            continue
+        name = str(function.get("name") or "").strip()
+        if not name:
+            continue
+        parameters = function.get("parameters")
+        if isinstance(parameters, Mapping):
+            properties = parameters.get("properties")
+            if isinstance(properties, Mapping):
+                schemas[name] = properties
+    return schemas
+
+
+def _coerce_tool_call_arguments(
+    calls: list[ToolCall],
+    tools: tuple[Mapping[str, Any], ...],
+    *,
+    format_name: str,
+) -> tuple[ToolCall, ...]:
+    schemas = (
+        _tool_parameter_schemas(tools)
+        if format_name == "qwen_xml" and tools
+        else {}
+    )
+    normalized: list[ToolCall] = []
+    for call in calls:
+        arguments = call.arguments
+        properties = schemas.get(call.name)
+        if properties and isinstance(arguments, Mapping):
+            arguments = {
+                key: _coerce_xml_value(value, properties.get(key))
+                for key, value in arguments.items()
+            }
+        normalized.append(
+            ToolCall(
+                name=call.name,
+                arguments=arguments,
+                call_id=call.call_id,
+                index=call.index,
+                format=format_name,
+                raw=call.raw,
+            )
+        )
+    return tuple(normalized)
+
+
 @dataclass(slots=True)
 class SnapshotForkRunner:
     """Run one D1 fork from an externally captured Actor stream snapshot."""
@@ -324,11 +434,51 @@ class SnapshotForkRunner:
         default_factory=default_tool_call_formatter_registry
     )
     prompt_renderers: Mapping[str, PromptRenderer] = field(default_factory=dict)
+    prompt_token_id_renderer: Any = None
+    max_cached_bases: int = 256
+    _base_cache: dict[tuple[str, str], tuple[Any, str]] = field(
+        default_factory=dict, init=False, repr=False
+    )
 
     def __post_init__(self) -> None:
         if self.max_draft_tokens <= 0:
             raise ValueError("max_draft_tokens must be positive")
+        if self.max_cached_bases < 0:
+            raise ValueError("max_cached_bases must be non-negative")
         validate_fork_cache(self.engine, self.cache_policy)
+
+    def evict_cached_base(self, request_id: str) -> None:
+        for key in [k for k in self._base_cache if k[0] == request_id]:
+            self._base_cache.pop(key, None)
+
+    async def _render_base_cached(
+        self,
+        actor_request: InferenceRequest,
+        *,
+        renderer: PromptRenderer | None,
+        renderer_key: str,
+    ) -> str:
+        if actor_request.prompt is not None or self.max_cached_bases == 0:
+            return await render_fork_base(
+                actor_request, prompt_renderer=renderer
+            )
+        cache_key = (actor_request.request_id, renderer_key)
+        signature = (
+            actor_request.model,
+            actor_request.messages,
+            actor_request.tools,
+        )
+        cached = self._base_cache.get(cache_key)
+        if cached is not None and cached[0] == signature:
+            return cached[1]
+        base_prompt = await render_fork_base(
+            actor_request, prompt_renderer=renderer
+        )
+        self._base_cache.pop(cache_key, None)
+        self._base_cache[cache_key] = (signature, base_prompt)
+        while len(self._base_cache) > self.max_cached_bases:
+            del self._base_cache[next(iter(self._base_cache))]
+        return base_prompt
 
     async def run(self, payload: Mapping[str, Any]) -> DraftRequest:
         fork_started_at = time.perf_counter()
@@ -411,9 +561,15 @@ class SnapshotForkRunner:
                 f"tool-call profile {resolution.profile.profile_id!r} requires "
                 f"prompt renderer {resolution.profile.prompt_renderer!r}"
             )
-        base_prompt = await render_fork_base(
+        renderer_key = (
+            resolution.profile.prompt_renderer
+            if resolution is not None and profile_prompt_renderer is not None
+            else "__default__"
+        )
+        base_prompt = await self._render_base_cached(
             actor_request,
-            prompt_renderer=profile_prompt_renderer or self.prompt_renderer,
+            renderer=profile_prompt_renderer or self.prompt_renderer,
+            renderer_key=renderer_key,
         )
         continuation = self.continuation_planner.plan(
             base_prompt,
@@ -422,16 +578,32 @@ class SnapshotForkRunner:
             forced_prefix=forced_prefix,
             profile=resolution.profile if resolution is not None else None,
         )
+        raw_stop = options.get("stop")
+        stop_sequences = (
+            tuple(str(item) for item in raw_stop if str(item))
+            if isinstance(raw_stop, (list, tuple))
+            else ()
+        )
+        extra: dict[str, Any] = (
+            {"logprobs": True, "top_logprobs": 1} if require_logprobs else {}
+        )
+        if self.prompt_token_id_renderer is not None:
+            rendered_ids = self.prompt_token_id_renderer(
+                actor_request,
+                continuation.observed_text,
+                continuation.forced_suffix,
+            )
+            if asyncio.iscoroutine(rendered_ids):
+                rendered_ids = await rendered_ids
+            if rendered_ids is not None:
+                extra["prompt_token_ids"] = tuple(int(t) for t in rendered_ids)
         builder = PrefixForkBuilder(
             forced_prefix=continuation.forced_suffix,
             base_prompt=base_prompt,
             max_tokens=max_tokens,
             temperature=temperature,
-            extra=(
-                {"logprobs": True, "top_logprobs": 1}
-                if require_logprobs
-                else {}
-            ),
+            stop=stop_sequences,
+            extra=extra,
         )
         fork_request = await builder.build(
             actor_request,
@@ -497,16 +669,10 @@ class SnapshotForkRunner:
                 "draft_boundary must match the selected tool-call format: "
                 f"expected {continuation.boundary!r}"
             )
-        calls = tuple(
-            ToolCall(
-                name=call.name,
-                arguments=call.arguments,
-                call_id=call.call_id,
-                index=call.index,
-                format=format_name,
-                raw=call.raw,
-            )
-            for call in decoded
+        calls = _coerce_tool_call_arguments(
+            decoded,
+            actor_request.tools,
+            format_name=format_name,
         )
         draft_builder = ToolCallDraftBuilder(
             formatter=(
@@ -683,6 +849,8 @@ class _ControlState:
     self_draft: DraftRequest | None = None
     closed: bool = False
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    active_forks: set[asyncio.Task[DraftRequest]] = field(default_factory=set)
+    superseded_forks: set[asyncio.Task[DraftRequest]] = field(default_factory=set)
 
 
 class SelfSpeculationControlPlane:
@@ -724,7 +892,33 @@ class SelfSpeculationControlPlane:
             raise RuntimeError("sidecar fork runner is not configured")
         request_id = _payload_request_id(payload)
         state = await self._state_for(request_id)
-        draft = await self.fork_runner.run(payload)
+        for previous in tuple(state.active_forks):
+            if not previous.done():
+                state.superseded_forks.add(previous)
+                previous.cancel()
+        fork_task: asyncio.Task[DraftRequest] = asyncio.create_task(
+            self.fork_runner.run(payload)
+        )
+        state.active_forks.add(fork_task)
+        try:
+            draft = await fork_task
+        except asyncio.CancelledError as error:
+            if not fork_task.done():
+                fork_task.cancel()
+                await asyncio.gather(fork_task, return_exceptions=True)
+                raise
+            if state.closed:
+                raise ControlRequestClosedError(
+                    f"self-speculation request {request_id!r} is already cleared"
+                ) from error
+            if fork_task in state.superseded_forks:
+                raise ControlRequestClosedError(
+                    f"self-speculation fork for {request_id!r} was superseded"
+                ) from error
+            raise
+        finally:
+            state.active_forks.discard(fork_task)
+            state.superseded_forks.discard(fork_task)
         async with state.lock:
             self._ensure_open(request_id, state)
             state.self_draft = draft
@@ -742,10 +936,15 @@ class SelfSpeculationControlPlane:
             state = self._states.pop(request_id, None)
             if state is not None:
                 state.closed = True
+                for task in tuple(state.active_forks):
+                    if not task.done():
+                        task.cancel()
             self._closed_requests.pop(request_id, None)
             self._closed_requests[request_id] = None
             while len(self._closed_requests) > self._max_closed_requests:
                 del self._closed_requests[next(iter(self._closed_requests))]
+        if self.fork_runner is not None:
+            self.fork_runner.evict_cached_base(request_id)
         if state is not None:
             async with state.lock:
                 return await self.feedback.clear(request_id)
@@ -860,9 +1059,23 @@ def install_self_speculation_routes(
             ),
         }
 
+    async def capabilities() -> dict[str, Any]:
+        runner = control_plane.fork_runner
+        return {
+            "capabilities": {
+                "fork": runner is not None,
+                "candidates": True,
+                "logprobs": bool(
+                    runner is not None and runner.engine.capabilities.logprobs
+                ),
+                "provider": False,
+            }
+        }
+
     add_api_route(prefix + "/candidates", candidates, methods=["POST"])
     add_api_route(prefix + "/fork", fork, methods=["POST"])
     add_api_route(prefix + "/clear", clear, methods=["POST"])
+    add_api_route(prefix + "/capabilities", capabilities, methods=["GET"])
     setattr(state, marker, True)
     return True
 

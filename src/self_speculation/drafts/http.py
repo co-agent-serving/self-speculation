@@ -93,7 +93,12 @@ class HTTPDraftFeedback:
         self.headers = dict(headers or {})
         self.timeout = timeout
         self.name = name
-        self._client = client or module.AsyncClient()
+        self._client = client or module.AsyncClient(
+            limits=module.Limits(
+                max_connections=64,
+                max_keepalive_connections=32,
+            )
+        )
         self._owns_client = client is None
 
     def _headers(self) -> dict[str, str]:

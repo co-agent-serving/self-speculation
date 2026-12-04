@@ -183,7 +183,12 @@ class OpenAICompatibleEngine:
             cache_read_reporting=cache_read_reporting,
             max_context_tokens=max_context_tokens,
         )
-        self._client = client or module.AsyncClient()
+        self._client = client or module.AsyncClient(
+            limits=module.Limits(
+                max_connections=64,
+                max_keepalive_connections=32,
+            )
+        )
         self._owns_client = client is None
 
     async def prompt_token_count(self, request: InferenceRequest) -> int:
@@ -229,7 +234,11 @@ class OpenAICompatibleEngine:
             body["stop"] = list(request.stop)
 
         if request.prompt is not None:
-            body["prompt"] = request.prompt
+            prompt_token_ids = body.pop("prompt_token_ids", None)
+            if prompt_token_ids is not None:
+                body["prompt"] = [int(token) for token in prompt_token_ids]
+            else:
+                body["prompt"] = request.prompt
             return self.completions_url, body
 
         body["messages"] = [dict(message) for message in request.messages]
