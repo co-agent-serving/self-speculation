@@ -616,7 +616,7 @@ def install_vllm_http_routes(
                 "fork": False,
                 "candidates": True,
                 "logprobs": False,
-                "provider": False,
+                "provider": True,
             }
         }
 

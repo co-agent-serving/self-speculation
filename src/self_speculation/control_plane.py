@@ -993,6 +993,7 @@ def install_self_speculation_routes(
     control_plane: SelfSpeculationControlPlane,
     *,
     prefix: str = "/self-speculation",
+    provider: bool = False,
 ) -> bool:
     """Install the portable agent-facing candidate/fork/clear protocol."""
 
@@ -1068,7 +1069,7 @@ def install_self_speculation_routes(
                 "logprobs": bool(
                     runner is not None and runner.engine.capabilities.logprobs
                 ),
-                "provider": False,
+                "provider": bool(provider),
             }
         }
 
