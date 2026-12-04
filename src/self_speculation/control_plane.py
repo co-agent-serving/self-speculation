@@ -87,7 +87,22 @@ def _tool_name_logprobs(
     cursor = 0
     matched_calls = 0
     for call in calls:
-        start = generated.find(call.name, cursor)
+        search_start = cursor
+        next_cursor: int | None = None
+        if call.raw:
+            raw_pos = generated.find(call.raw, cursor)
+            if raw_pos >= 0:
+                search_start = raw_pos
+                next_cursor = raw_pos + len(call.raw)
+            else:
+                name_in_raw = call.raw.find(call.name)
+                if name_in_raw >= 0:
+                    tail = call.raw[name_in_raw:]
+                    tail_pos = generated.find(tail, cursor)
+                    if tail_pos >= 0:
+                        search_start = tail_pos
+                        next_cursor = tail_pos + len(tail)
+        start = generated.find(call.name, search_start)
         if start < 0:
             continue
         end = start + len(call.name)
@@ -95,7 +110,7 @@ def _tool_name_logprobs(
         if values:
             selected.extend(values)
             matched_calls += 1
-        cursor = end
+        cursor = max(end, next_cursor) if next_cursor is not None else end
     if not selected:
         return {"token_count": 0, "matched_calls": 0}
     minimum = min(selected)

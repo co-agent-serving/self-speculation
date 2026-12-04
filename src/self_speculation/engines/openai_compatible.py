@@ -234,11 +234,25 @@ class OpenAICompatibleEngine:
             body["stop"] = list(request.stop)
 
         if request.prompt is not None:
+            top_logprobs = body.pop("top_logprobs", None)
+            if isinstance(body.get("logprobs"), bool):
+                if body["logprobs"]:
+                    body["logprobs"] = (
+                        int(top_logprobs)
+                        if isinstance(top_logprobs, int)
+                        and not isinstance(top_logprobs, bool)
+                        and top_logprobs > 0
+                        else 1
+                    )
+                else:
+                    body.pop("logprobs", None)
             prompt_token_ids = body.pop("prompt_token_ids", None)
             if prompt_token_ids is not None:
                 body["prompt"] = [int(token) for token in prompt_token_ids]
             else:
                 body["prompt"] = request.prompt
+                if self.name == "vllm" and request.parent_request_id is not None:
+                    body.setdefault("add_special_tokens", False)
             return self.completions_url, body
 
         body["messages"] = [dict(message) for message in request.messages]

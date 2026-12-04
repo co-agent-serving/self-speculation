@@ -943,6 +943,28 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
             {"fork": True, "candidates": True, "logprobs": True, "provider": False},
         )
 
+    def test_tool_name_logprobs_skips_matching_name_inside_earlier_arguments(self) -> None:
+        from self_speculation.control_plane import _tool_name_logprobs
+        from self_speculation.models import TokenLogprob, ToolCall
+
+        raw1 = "<function=bash>\n<parameter=command>read foo</parameter>\n</function>"
+        raw2 = "<function=read>\n<parameter=path>foo</parameter>\n</function>"
+        tokens = (
+            TokenLogprob("bash", -0.02),
+            TokenLogprob(">\n<parameter=command>", -0.01),
+            TokenLogprob("read", -2.5),
+            TokenLogprob(" foo</parameter>\n</function>\n<tool_call>\n<function=", -0.01),
+            TokenLogprob("read", -0.05),
+            TokenLogprob(">\n<parameter=path>foo</parameter>\n</function>", -0.01),
+        )
+        calls = (
+            ToolCall(name="bash", arguments={"command": "read foo"}, raw=raw1),
+            ToolCall(name="read", arguments={"path": "foo"}, index=1, raw=raw2),
+        )
+        stats = _tool_name_logprobs(tokens, calls)
+        self.assertEqual(stats["matched_calls"], 2)
+        self.assertAlmostEqual(stats["minimum"], -0.05)
+
 
 def candidate_payload():
     return {

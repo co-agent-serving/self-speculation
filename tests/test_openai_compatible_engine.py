@@ -245,6 +245,23 @@ class OpenAICompatibleEngineTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(chunks[0].usage["cache_read_tokens"], 16)
         await client.aclose()
 
+    async def test_normalizes_completion_logprobs_and_vllm_fork_special_tokens(self) -> None:
+        client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(200)))
+        engine = VLLMEngine("http://engine/v1", client=client, prefix_cache=True)
+        url, body = engine._payload(
+            InferenceRequest(
+                prompt="PROMPT",
+                request_id="req:fork",
+                parent_request_id="req",
+                extra={"logprobs": True, "top_logprobs": 1},
+            )
+        )
+        self.assertEqual(url, "http://engine/v1/completions")
+        self.assertEqual(body["logprobs"], 1)
+        self.assertNotIn("top_logprobs", body)
+        self.assertFalse(body["add_special_tokens"])
+        await client.aclose()
+
 
 if __name__ == "__main__":
     unittest.main()

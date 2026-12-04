@@ -692,7 +692,10 @@ def install_vllm_request_id_hook(runner_class: type[Any] | None = None) -> bool:
         result = original(runner, *args, **kwargs)
         overlay = getattr(runner, _OVERLAY_ATTR, None)
         if overlay is not None and overlay.store.has_active_requests:
-            return overlay.apply(runner, result)
+            sampled = kwargs.get("sampled_token_ids")
+            if sampled is None and len(args) > 1 and isinstance(args[1], Sequence):
+                sampled = args[1]
+            return overlay.apply(runner, result, sampled_token_ids=sampled)
         return result
 
     setattr(runner_class, "propose_draft_token_ids", with_request_ids)
@@ -794,7 +797,13 @@ class _VLLMDraftState:
 class VLLMBoundaryOverlay(_VLLMDraftState):
     """Overlay D3 boundary drafts onto a native vLLM drafter (such as MTP)."""
 
-    def apply(self, runner: Any, result: Any) -> Any:
+    def apply(
+        self,
+        runner: Any,
+        result: Any,
+        *,
+        sampled_token_ids: Sequence[Sequence[int]] | None = None,
+    ) -> Any:
         if result is None or not self.store.has_active_requests:
             return result
         input_batch = getattr(runner, "input_batch", None)
@@ -808,11 +817,16 @@ class VLLMBoundaryOverlay(_VLLMDraftState):
         ):
             return result
         batch_size = len(request_ids)
+        check_sampled = (
+            sampled_token_ids is not None and len(sampled_token_ids) == batch_size
+        )
         if isinstance(result, list):
             if len(result) != batch_size:
                 return result
             updated: list[Any] | None = None
             for index, request_id in enumerate(request_ids):
+                if check_sampled and not sampled_token_ids[index]:
+                    continue
                 proposal = self.store.offer(
                     str(request_id),
                     token_ids_cpu[index],
@@ -833,6 +847,8 @@ class VLLMBoundaryOverlay(_VLLMDraftState):
             return result
         copied = None
         for index, request_id in enumerate(request_ids):
+            if check_sampled and not sampled_token_ids[index]:
+                continue
             proposal = self.store.offer(
                 str(request_id),
                 token_ids_cpu[index],
