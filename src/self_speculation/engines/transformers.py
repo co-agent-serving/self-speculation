@@ -106,15 +106,17 @@ class TransformersBoundaryCandidateGenerator:
             raise ValueError(
                 "Transformers boundary drafts require batch size 1 token IDs"
             )
-        sequence = self.prefix_token_ids + tuple(
-            int(item) for item in input_ids[0].tolist()
-        )
-        sequence_length = len(sequence)
+        if not self.store.has_request(self.request_id):
+            self._last_candidate_length = 0
+            return input_ids, None
+        tail = input_ids[0].tolist()
+        prefix_len = len(self.prefix_token_ids)
         proposal = self.store.offer(
             self.request_id,
-            sequence,
-            sequence_length=sequence_length,
+            tail,
+            sequence_length=prefix_len + len(tail),
             max_tokens=self.max_tokens,
+            prompt_offset=prefix_len,
         )
         if proposal is None:
             self._last_candidate_length = 0
@@ -124,8 +126,7 @@ class TransformersBoundaryCandidateGenerator:
         candidate = torch.tensor(
             [proposal.token_ids],
             dtype=input_ids.dtype,
-            device=input_ids.device,
-        )
+        ).to(device=input_ids.device, non_blocking=True)
         self._last_candidate_length = len(proposal.token_ids)
         self.proposal_count += 1
         self.proposed_tokens += self._last_candidate_length

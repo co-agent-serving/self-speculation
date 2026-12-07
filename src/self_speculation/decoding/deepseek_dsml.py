@@ -71,6 +71,8 @@ class DeepSeekDsmlToolCallParser:
     name: str = "deepseek_dsml"
 
     def parse(self, text: str) -> tuple[ToolCall, ...]:
+        if "DSML" not in text and "dsml" not in text.lower():
+            return ()
         calls: list[ToolCall] = []
         for index, invoke in enumerate(_INVOKE_RE.finditer(text)):
             invoke_attributes = _attributes(invoke.group(1))

@@ -217,15 +217,23 @@ class StreamingToolCallDecoder:
     def feed(self, chunk: StreamChunk) -> Iterable[ToolCall]:
         if self._finished:
             raise RuntimeError("cannot feed a finished decoder")
-        self.buffer += chunk.generated_text
-        if len(self.buffer) > self.max_buffer_chars:
-            raise ValueError("tool-call decode buffer exceeded max_buffer_chars")
+        text = chunk.generated_text
+        if text:
+            self.buffer += text
+            if len(self.buffer) > self.max_buffer_chars:
+                raise ValueError("tool-call decode buffer exceeded max_buffer_chars")
         if chunk.tool_call_deltas:
             self._structured_seen = True
             for delta in chunk.tool_call_deltas:
                 self._apply_delta(delta)
-        structured = self._structured_calls(final=chunk.finish_reason is not None)
-        return structured or self._text_calls()
+        if self._structured_seen:
+            structured = self._structured_calls(final=chunk.finish_reason is not None)
+            if structured:
+                return structured
+            return ()
+        if not text and chunk.finish_reason is None:
+            return ()
+        return self._text_calls()
 
     def finish(self) -> Iterable[ToolCall]:
         if self._finished:

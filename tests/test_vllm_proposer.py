@@ -544,6 +544,60 @@ class VLLMHTTPRoutesTest(unittest.IsolatedAsyncioTestCase):
         cleared = worker.self_speculation_clear_draft("main")
         self.assertTrue(cleared["removed"])
 
+    def test_discovers_npu_workers_and_overlays_wrapped_or_stored_drafts(self) -> None:
+        import sys
+        import types
+        import numpy as np
+
+        class FakeNPUWorker:
+            pass
+
+        class FakeNPURunner:
+            def __init__(self) -> None:
+                self.drafter = SimpleNamespace(num_speculative_tokens=3)
+                self.input_batch = SimpleNamespace(
+                    req_ids=["main", "idle"],
+                    num_tokens_no_spec=np.asarray([3, 3], dtype=np.int32),
+                    token_ids_cpu=np.asarray([[90, 91, 10, 0, 0], [90, 91, 5, 0, 0]], dtype=np.int32),
+                )
+                self.requests = {"main": SimpleNamespace(prompt_token_ids=[90, 91])}
+                self._draft_token_ids = None
+
+            def propose_draft_token_ids(self, _sched, _sampled):
+                self._draft_token_ids = np.asarray([[1, 2, 3], [4, 5, 6]], dtype=np.int32)
+                return None
+
+        fake_worker_mod = types.ModuleType("vllm_ascend.worker.worker")
+        fake_worker_mod.NPUWorker = FakeNPUWorker
+        fake_runner_mod = types.ModuleType("vllm_ascend.worker.model_runner_v1")
+        fake_runner_mod.NPUModelRunner = FakeNPURunner
+        with patch.dict(
+            sys.modules,
+            {
+                "vllm_ascend": types.ModuleType("vllm_ascend"),
+                "vllm_ascend.worker": types.ModuleType("vllm_ascend.worker"),
+                "vllm_ascend.worker.worker": fake_worker_mod,
+                "vllm_ascend.worker.model_runner_v1": fake_runner_mod,
+            },
+        ):
+            self.assertTrue(install_vllm_worker_rpc())
+            self.assertTrue(install_vllm_request_id_hook())
+
+        worker = FakeNPUWorker()
+        worker.model_runner = FakeNPURunner()
+        worker.self_speculation_register_draft_bundle("main", [[20, 21, 22]], [[10]], None, None)
+        # Pass an ndarray as sampled_token_ids (must not trigger ambiguous-truthiness errors)
+        worker.model_runner.propose_draft_token_ids(None, np.asarray([[10], [5]]))
+        self.assertEqual(worker.model_runner._draft_token_ids.tolist(), [[20, 21, 22], [4, 5, 6]])
+        # Wrapped DraftTokenIds object
+        wrapper = SimpleNamespace(draft_token_ids=np.asarray([[1, 2, 3], [4, 5, 6]], dtype=np.int32))
+        worker.self_speculation_register_draft_bundle("main", [[30, 31, 32]], [[10]], None, None)
+        worker.model_runner.input_batch.num_tokens_no_spec = np.asarray([4, 3], dtype=np.int32)
+        worker.model_runner.input_batch.token_ids_cpu[0, 3] = 30
+        overlay = getattr(worker.model_runner, "_self_speculation_boundary_overlay")
+        overlay.apply(worker.model_runner, wrapper)
+        self.assertEqual(wrapper.draft_token_ids[0, :2].tolist(), [31, 32])
+
 
 if __name__ == "__main__":
     unittest.main()

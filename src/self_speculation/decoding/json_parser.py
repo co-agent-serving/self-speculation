@@ -69,13 +69,16 @@ def _entries(value: Any) -> list[dict[str, Any]]:
     ]
 
 
+_JSON_DECODER = json.JSONDecoder()
+
+
 def _decode_segment(segment: str) -> tuple[Any, str] | None:
     openers = [position for position in (segment.find("{"), segment.find("[")) if position >= 0]
     if not openers:
         return None
     start = min(openers)
     try:
-        value, end = json.JSONDecoder().raw_decode(segment, start)
+        value, end = _JSON_DECODER.raw_decode(segment, start)
     except json.JSONDecodeError:
         return None
     return value, segment[start:end]
@@ -110,6 +113,8 @@ class JsonToolCallParser:
         return segments
 
     def parse(self, text: str) -> tuple[ToolCall, ...]:
+        if "}" not in text:
+            return ()
         calls: list[ToolCall] = []
         next_index = 0
         for segment in self._segments(text):

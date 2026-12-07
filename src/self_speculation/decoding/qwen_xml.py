@@ -13,6 +13,7 @@ _FUNCTION_RE = re.compile(
     r"<\s*function\s*=\s*([^>]+?)\s*>(.*?)<\s*/\s*function\s*>",
     re.DOTALL | re.IGNORECASE,
 )
+_FUNCTION_CLOSE_RE = re.compile(r"<\s*/\s*function\s*>", re.IGNORECASE)
 _PARAMETER_RE = re.compile(
     r"<\s*parameter\s*=\s*([^>]+?)\s*>(.*?)<\s*/\s*parameter\s*>",
     re.DOTALL | re.IGNORECASE,
@@ -46,6 +47,8 @@ class QwenXmlToolCallParser:
     name: str = "qwen_xml"
 
     def parse(self, text: str) -> tuple[ToolCall, ...]:
+        if "</function>" not in text and not _FUNCTION_CLOSE_RE.search(text):
+            return ()
         calls: list[ToolCall] = []
         for index, match in enumerate(_FUNCTION_RE.finditer(text)):
             function_name = unescape(match.group(1)).strip()

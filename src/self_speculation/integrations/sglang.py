@@ -23,6 +23,7 @@ SGLANG_CONTROL_PREFIX = "self-speculation:v1:"
 _STORE_ATTRIBUTE = "_self_speculation_boundary_drafts"
 _PENDING_ATTRIBUTE = "_self_speculation_pending_drafts"
 _PENDING_LOCK_ATTRIBUTE = "_self_speculation_pending_drafts_lock"
+_LINEAR_TREE_CACHE_ATTRIBUTE = "_self_speculation_linear_trees"
 _PLUGIN_REGISTERED = False
 
 
@@ -112,6 +113,7 @@ def _worker_init(original: Callable[..., Any], worker: Any, *args: Any, **kwargs
     )
     setattr(worker, _PENDING_ATTRIBUTE, {})
     setattr(worker, _PENDING_LOCK_ATTRIBUTE, threading.RLock())
+    setattr(worker, _LINEAR_TREE_CACHE_ATTRIBUTE, {})
     return result
 
 
@@ -142,27 +144,60 @@ def _prepare_draft_tokens(
     if store is None:
         return original_result
 
-    requests = list(getattr(batch, "reqs", ()))
+    requests = getattr(batch, "reqs", None)
     if not requests:
         return original_result
-    pending = getattr(worker, _PENDING_ATTRIBUTE, {})
-    pending_lock = getattr(worker, _PENDING_LOCK_ATTRIBUTE, None)
-    resolved_pending: list[tuple[Any, Mapping[str, Any]]] = []
-    if pending_lock is not None:
-        with pending_lock:
-            for request in requests:
-                request_id = str(getattr(request, "rid", None) or "")
-                payload = pending.pop(request_id, None)
-                if payload is None:
-                    continue
-                resolved_pending.append((request, payload))
-    for request, payload in resolved_pending:
-        store.register_bundle(
-            _control_bundle(payload, prompt_token_count=len(request.origin_input_ids))
-        )
+    pending = getattr(worker, _PENDING_ATTRIBUTE, None)
+    if pending:
+        pending_lock = getattr(worker, _PENDING_LOCK_ATTRIBUTE, None)
+        resolved_pending: list[tuple[Any, Mapping[str, Any]]] = []
+        if pending_lock is not None:
+            with pending_lock:
+                if pending:
+                    for request in requests:
+                        request_id = getattr(request, "rid", None)
+                        if not request_id:
+                            continue
+                        key = request_id if isinstance(request_id, str) else str(request_id)
+                        payload = pending.pop(key, None)
+                        if payload is not None:
+                            resolved_pending.append((request, payload))
+        for request, payload in resolved_pending:
+            store.register_bundle(
+                _control_bundle(payload, prompt_token_count=len(request.origin_input_ids))
+            )
     if not store.has_active_requests:
         return original_result
     draft_token_num = int(worker.draft_token_num)
+
+    matched: list[tuple[int, tuple[int, ...]]] = []
+    for index, request in enumerate(requests):
+        raw_id = getattr(request, "rid", None)
+        if not raw_id:
+            continue
+        request_id = raw_id if isinstance(raw_id, str) else str(raw_id)
+        if not store.has_request(request_id):
+            continue
+        prompt_len = len(request.origin_input_ids)
+        prev = _previous_tokens(worker, batch, index)
+        output_ids = request.output_ids
+        if prev:
+            generated = [int(token) for token in output_ids]
+            generated.extend(prev)
+        else:
+            generated = output_ids
+        proposal = store.offer(
+            request_id,
+            generated,
+            sequence_length=prompt_len + len(generated),
+            max_tokens=draft_token_num,
+            prompt_offset=prompt_len,
+        )
+        if proposal is not None:
+            matched.append((index, proposal.token_ids))
+
+    if not matched:
+        return original_result
 
     try:
         import numpy as np
@@ -170,40 +205,27 @@ def _prepare_draft_tokens(
         raise SGLangIntegrationError("SGLang boundary injection requires numpy") from error
 
     draft_tokens, mask = original_result
-    rows = np.array(draft_tokens, copy=True).reshape(len(requests), draft_token_num)
+    batch_size = len(requests)
+    rows = np.array(draft_tokens, copy=True).reshape(batch_size, draft_token_num)
     trees = np.array(mask, copy=True).reshape(
-        len(requests), draft_token_num, draft_token_num
+        batch_size, draft_token_num, draft_token_num
     )
-    linear_tree = np.tril(
-        np.ones((draft_token_num, draft_token_num), dtype=trees.dtype)
-    )
-    changed = False
-    for index, request in enumerate(requests):
-        request_id = getattr(request, "rid", None)
-        if not request_id:
-            continue
-        sequence = [int(token) for token in request.origin_input_ids]
-        sequence.extend(int(token) for token in request.output_ids)
-        sequence.extend(_previous_tokens(worker, batch, index))
-        proposal = store.offer(
-            str(request_id),
-            sequence,
-            sequence_length=len(sequence),
-            max_tokens=draft_token_num,
+    tree_cache = getattr(worker, _LINEAR_TREE_CACHE_ATTRIBUTE, None)
+    cache_key = (draft_token_num, trees.dtype)
+    linear_tree = tree_cache.get(cache_key) if isinstance(tree_cache, dict) else None
+    if linear_tree is None:
+        linear_tree = np.tril(
+            np.ones((draft_token_num, draft_token_num), dtype=trees.dtype)
         )
-        if proposal is None:
-            continue
-        proposed = proposal.token_ids
+        if isinstance(tree_cache, dict):
+            tree_cache[cache_key] = linear_tree
+    for index, proposed in matched:
         rows[index, : len(proposed)] = proposed
         if len(proposed) < draft_token_num:
             # SGLang's NGRAM verifier has a fixed node budget.  Padding remains
             # correctness-preserving because every node is target-verified.
             rows[index, len(proposed) :] = proposed[-1]
         trees[index] = linear_tree
-        changed = True
-
-    if not changed:
-        return original_result
     return rows.reshape(-1), trees.reshape(-1)
 
 

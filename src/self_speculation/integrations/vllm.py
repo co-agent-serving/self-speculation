@@ -143,24 +143,48 @@ def _worker_request_id(runner: Any, external_request_id: str) -> str:
     )
 
 
-def install_vllm_worker_rpc(worker_class: type[Any] | None = None) -> bool:
-    """Install request-scoped draft control methods on a vLLM V1 worker."""
+_DEFAULT_WORKER_TARGETS: tuple[tuple[str, str], ...] = (
+    ("vllm.v1.worker.gpu_worker", "Worker"),
+    ("vllm_ascend.worker.worker", "NPUWorker"),
+    ("vllm_ascend.worker.worker_v1", "NPUWorker"),
+    ("vllm_ascend.worker.v2.worker", "NPUWorker"),
+)
+_DEFAULT_RUNNER_TARGETS: tuple[tuple[str, str], ...] = (
+    ("vllm.v1.worker.gpu_model_runner", "GPUModelRunner"),
+    ("vllm_ascend.worker.model_runner_v1", "NPUModelRunner"),
+    ("vllm_ascend.worker.v2.model_runner", "NPUModelRunner"),
+    ("vllm_ascend.worker.model_runner", "NPUModelRunner"),
+)
 
-    if worker_class is None:
+
+def _discover_classes(
+    targets: tuple[tuple[str, str], ...],
+) -> list[type[Any]]:
+    import importlib
+
+    found: list[type[Any]] = []
+    seen: set[type[Any]] = set()
+    for module_name, attr_name in targets:
         try:
-            from vllm.v1.worker.gpu_worker import Worker
-        except ImportError as error:  # pragma: no cover - requires optional vLLM
-            raise ImportError("vLLM worker RPC integration requires vLLM V1") from error
-        worker_class = Worker
+            module = importlib.import_module(module_name)
+        except ImportError:
+            continue
+        cls = getattr(module, attr_name, None)
+        if isinstance(cls, type) and cls not in seen:
+            seen.add(cls)
+            found.append(cls)
+    return found
 
-    if getattr(worker_class, _RPC_MARKER, False):
+
+def _install_worker_rpc_on_class(worker_class: type[Any]) -> bool:
+    if worker_class.__dict__.get(_RPC_MARKER, False):
         return False
     method_names = (
         REGISTER_DRAFT_BUNDLE_RPC,
         CLEAR_DRAFT_RPC,
         DRAFT_STATUS_RPC,
     )
-    collisions = [name for name in method_names if hasattr(worker_class, name)]
+    collisions = [name for name in method_names if name in worker_class.__dict__]
     if collisions:
         raise RuntimeError(
             "vLLM worker already defines self-speculation RPC methods: "
@@ -216,6 +240,23 @@ def install_vllm_worker_rpc(worker_class: type[Any] | None = None) -> bool:
     setattr(worker_class, DRAFT_STATUS_RPC, status)
     setattr(worker_class, _RPC_MARKER, True)
     return True
+
+
+def install_vllm_worker_rpc(worker_class: type[Any] | None = None) -> bool:
+    """Install request-scoped draft control methods on vLLM V1 GPU/NPU workers."""
+
+    if worker_class is not None:
+        return _install_worker_rpc_on_class(worker_class)
+    classes = _discover_classes(_DEFAULT_WORKER_TARGETS)
+    if not classes:
+        raise ImportError(
+            "vLLM worker RPC integration requires vLLM V1 (GPU or vllm-ascend NPU)"
+        )
+    installed = False
+    for cls in classes:
+        if _install_worker_rpc_on_class(cls):
+            installed = True
+    return installed
 
 
 async def _invoke_rpc(callback: Any, *args: Any, **kwargs: Any) -> Any:
@@ -655,27 +696,13 @@ class SelfSpeculationEndpointPlugin:
         setattr(state, _PLUGIN_ENGINE_CLIENT_STATE, engine_client)
 
 
-def install_vllm_request_id_hook(runner_class: type[Any] | None = None) -> bool:
-    """Route current vLLM batch request IDs into a custom proposer.
-
-    Current vLLM custom proposers receive token rows but not the corresponding
-    request IDs. This narrow wrapper supplies ``input_batch.req_ids`` immediately
-    before vLLM invokes the proposer. Returns ``True`` when newly installed.
-    """
-
-    if runner_class is None:
-        try:
-            from vllm.v1.worker.gpu_model_runner import GPUModelRunner
-        except ImportError as error:  # pragma: no cover - requires optional vLLM
-            raise ImportError("VLLMBoundaryProposer requires vLLM V1") from error
-        runner_class = GPUModelRunner
-
-    if getattr(runner_class, _HOOK_MARKER, False):
+def _install_request_id_hook_on_class(runner_class: type[Any]) -> bool:
+    if runner_class.__dict__.get(_HOOK_MARKER, False):
         return False
     original = getattr(runner_class, "propose_draft_token_ids", None)
     if original is None or not callable(original):
         raise RuntimeError(
-            "unsupported vLLM version: GPUModelRunner.propose_draft_token_ids "
+            "unsupported vLLM version: model runner propose_draft_token_ids "
             "was not found"
         )
 
@@ -693,14 +720,35 @@ def install_vllm_request_id_hook(runner_class: type[Any] | None = None) -> bool:
         overlay = getattr(runner, _OVERLAY_ATTR, None)
         if overlay is not None and overlay.store.has_active_requests:
             sampled = kwargs.get("sampled_token_ids")
-            if sampled is None and len(args) > 1 and isinstance(args[1], Sequence):
+            if sampled is None and len(args) > 1:
                 sampled = args[1]
+            if not isinstance(sampled, (list, tuple)):
+                sampled = None
             return overlay.apply(runner, result, sampled_token_ids=sampled)
         return result
 
     setattr(runner_class, "propose_draft_token_ids", with_request_ids)
     setattr(runner_class, _HOOK_MARKER, True)
     return True
+
+
+def install_vllm_request_id_hook(runner_class: type[Any] | None = None) -> bool:
+    """Route current vLLM batch request IDs into a custom proposer (GPU & NPU)."""
+
+    if runner_class is not None:
+        return _install_request_id_hook_on_class(runner_class)
+    classes = _discover_classes(_DEFAULT_RUNNER_TARGETS)
+    if not classes:
+        raise ImportError(
+            "VLLMBoundaryProposer requires vLLM V1 (GPU or vllm-ascend NPU)"
+        )
+    installed = False
+    for cls in classes:
+        if getattr(cls, "propose_draft_token_ids", None) is None:
+            continue
+        if _install_request_id_hook_on_class(cls):
+            installed = True
+    return installed
 
 
 class _VLLMDraftState:
@@ -794,8 +842,120 @@ class _VLLMDraftState:
         return asdict(self.store.snapshot())
 
 
+def _apply_2d_overlay(
+    target: Any,
+    updates: list[tuple[int, tuple[int, ...]]],
+    width: int,
+) -> Any:
+    copied = target.clone() if hasattr(target, "clone") else target.copy()
+    if hasattr(copied, "new_tensor"):
+        device = getattr(copied, "device", None)
+        is_accelerator = device is not None and getattr(device, "type", "cpu") != "cpu"
+        if is_accelerator:
+            try:
+                import torch
+
+                if len(updates) > 1 and all(len(tokens) == width for _, tokens in updates):
+                    row_indices = torch.tensor(
+                        [idx for idx, _ in updates], dtype=torch.long
+                    ).to(device=device, non_blocking=True)
+                    src = torch.tensor(
+                        [list(tokens) for _, tokens in updates], dtype=copied.dtype
+                    ).to(device=device, non_blocking=True)
+                    copied.index_copy_(0, row_indices, src)
+                    return copied
+                for index, tokens in updates:
+                    src = torch.tensor(tokens, dtype=copied.dtype).to(
+                        device=device, non_blocking=True
+                    )
+                    copied[index, : len(tokens)] = src
+                return copied
+            except Exception:
+                pass
+        for index, tokens in updates:
+            copied[index, : len(tokens)] = copied.new_tensor(tokens)
+        return copied
+    for index, tokens in updates:
+        copied[index, : len(tokens)] = tokens
+    return copied
+
+
 class VLLMBoundaryOverlay(_VLLMDraftState):
-    """Overlay D3 boundary drafts onto a native vLLM drafter (such as MTP)."""
+    """Overlay D3 boundary drafts onto a native vLLM drafter (GPU & NPU MTP)."""
+
+    def _collect_updates(
+        self,
+        request_ids: Sequence[Any],
+        num_tokens_no_spec: Any,
+        token_ids_cpu: Any,
+        *,
+        width: int,
+        sampled_token_ids: Sequence[Sequence[int]] | None,
+    ) -> list[tuple[int, tuple[int, ...]]]:
+        batch_size = len(request_ids)
+        check_sampled = (
+            isinstance(sampled_token_ids, (list, tuple))
+            and len(sampled_token_ids) == batch_size
+        )
+        items: list[tuple[int, str, Any, int]] = []
+        store = self.store
+        for index, raw_id in enumerate(request_ids):
+            request_id = raw_id if isinstance(raw_id, str) else str(raw_id)
+            if not store.has_request(request_id):
+                continue
+            if check_sampled and not sampled_token_ids[index]:
+                continue
+            items.append(
+                (index, request_id, token_ids_cpu[index], int(num_tokens_no_spec[index]))
+            )
+        if not items:
+            return []
+        return [
+            (row_index, proposal.token_ids)
+            for row_index, proposal in store.offer_batch(items, max_tokens=width)
+        ]
+
+    def _apply_value(
+        self,
+        value: Any,
+        request_ids: Sequence[Any],
+        num_tokens_no_spec: Any,
+        token_ids_cpu: Any,
+        sampled_token_ids: Sequence[Sequence[int]] | None,
+    ) -> tuple[Any, bool]:
+        batch_size = len(request_ids)
+        if isinstance(value, list):
+            if len(value) != batch_size:
+                return value, False
+            updates = self._collect_updates(
+                request_ids,
+                num_tokens_no_spec,
+                token_ids_cpu,
+                width=self.k,
+                sampled_token_ids=sampled_token_ids,
+            )
+            if not updates:
+                return value, False
+            updated = list(value)
+            for index, tokens in updates:
+                updated[index] = list(tokens)
+            return updated, True
+        shape = getattr(value, "shape", None)
+        if shape is not None and len(shape) == 2 and int(shape[0]) == batch_size:
+            width = min(self.k, int(shape[1]))
+            if width <= 0:
+                return value, False
+            updates = self._collect_updates(
+                request_ids,
+                num_tokens_no_spec,
+                token_ids_cpu,
+                width=width,
+                sampled_token_ids=sampled_token_ids,
+            )
+            if not updates:
+                return value, False
+            return _apply_2d_overlay(value, updates, width), True
+        return value, False
 
     def apply(
         self,
@@ -804,7 +964,7 @@ class VLLMBoundaryOverlay(_VLLMDraftState):
         *,
         sampled_token_ids: Sequence[Sequence[int]] | None = None,
     ) -> Any:
-        if result is None or not self.store.has_active_requests:
+        if not self.store.has_active_requests:
             return result
         input_batch = getattr(runner, "input_batch", None)
         request_ids = getattr(input_batch, "req_ids", None)
@@ -816,55 +976,44 @@ class VLLMBoundaryOverlay(_VLLMDraftState):
             or token_ids_cpu is None
         ):
             return result
-        batch_size = len(request_ids)
-        check_sampled = (
-            sampled_token_ids is not None and len(sampled_token_ids) == batch_size
-        )
-        if isinstance(result, list):
-            if len(result) != batch_size:
-                return result
-            updated: list[Any] | None = None
-            for index, request_id in enumerate(request_ids):
-                if check_sampled and not sampled_token_ids[index]:
-                    continue
-                proposal = self.store.offer(
-                    str(request_id),
-                    token_ids_cpu[index],
-                    sequence_length=int(num_tokens_no_spec[index]),
-                    max_tokens=self.k,
+        if result is None:
+            stored = getattr(runner, "_draft_token_ids", None)
+            if stored is not None:
+                updated_stored, changed = self._apply_value(
+                    stored,
+                    request_ids,
+                    num_tokens_no_spec,
+                    token_ids_cpu,
+                    sampled_token_ids,
                 )
-                if proposal is None:
-                    continue
-                if updated is None:
-                    updated = list(result)
-                updated[index] = list(proposal.token_ids)
-            return result if updated is None else updated
-        shape = getattr(result, "shape", None)
-        if shape is None or len(shape) != 2 or int(shape[0]) != batch_size:
-            return result
-        width = min(self.k, int(shape[1]))
-        if width <= 0:
-            return result
-        copied = None
-        for index, request_id in enumerate(request_ids):
-            if check_sampled and not sampled_token_ids[index]:
-                continue
-            proposal = self.store.offer(
-                str(request_id),
-                token_ids_cpu[index],
-                sequence_length=int(num_tokens_no_spec[index]),
-                max_tokens=width,
+                if changed:
+                    setattr(runner, "_draft_token_ids", updated_stored)
+            return None
+        updated, changed = self._apply_value(
+            result,
+            request_ids,
+            num_tokens_no_spec,
+            token_ids_cpu,
+            sampled_token_ids,
+        )
+        if changed:
+            return updated
+        inner = getattr(result, "draft_token_ids", None)
+        if inner is not None:
+            inner_ids = getattr(result, "req_ids", None) or request_ids
+            updated_inner, inner_changed = self._apply_value(
+                inner,
+                inner_ids,
+                num_tokens_no_spec,
+                token_ids_cpu,
+                sampled_token_ids,
             )
-            if proposal is None:
-                continue
-            if copied is None:
-                copied = result.clone() if hasattr(result, "clone") else result.copy()
-            tokens = proposal.token_ids
-            if hasattr(copied, "new_tensor"):
-                copied[index, : len(tokens)] = copied.new_tensor(tokens)
-            else:
-                copied[index, : len(tokens)] = tokens
-        return result if copied is None else copied
+            if inner_changed:
+                try:
+                    setattr(result, "draft_token_ids", updated_inner)
+                except (AttributeError, TypeError):
+                    pass
+        return result
 
 
 class VLLMBoundaryProposer(_VLLMDraftState):
@@ -896,25 +1045,29 @@ class VLLMBoundaryProposer(_VLLMDraftState):
     ) -> list[list[int]]:
         del slot_mappings
         batch_size = len(sampled_token_ids)
+        store = self.store
         if (
-            not self.store.has_active_requests
+            not store.has_active_requests
             or len(self._request_ids) != batch_size
         ):
             return [[] for _ in range(batch_size)]
 
-        proposals: list[list[int]] = []
+        items: list[tuple[int, str, Any, int]] = []
+        request_ids = self._request_ids
         for index, sampled_ids in enumerate(sampled_token_ids):
             if not sampled_ids:
-                proposals.append([])
                 continue
-            sequence_length = int(num_tokens_no_spec[index])
-            proposal = self.store.offer(
-                self._request_ids[index],
-                token_ids_cpu[index],
-                sequence_length=sequence_length,
-                max_tokens=self.k,
+            request_id = request_ids[index]
+            if not store.has_request(request_id):
+                continue
+            items.append(
+                (index, request_id, token_ids_cpu[index], int(num_tokens_no_spec[index]))
             )
-            proposals.append(list(proposal.token_ids) if proposal else [])
+        proposals: list[list[int]] = [[] for _ in range(batch_size)]
+        if not items:
+            return proposals
+        for row_index, proposal in store.offer_batch(items, max_tokens=self.k):
+            proposals[row_index] = list(proposal.token_ids)
         return proposals
 
     def load_model(self, *args: Any, **kwargs: Any) -> None:

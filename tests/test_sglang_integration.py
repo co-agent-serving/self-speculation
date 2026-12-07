@@ -281,6 +281,51 @@ class SGLangIntegrationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(output.loaded_token_count, 1)
         self.assertFalse(hasattr(manager, "_pending_load"))
 
+    def test_prepare_draft_tokens_skips_prompt_copy_and_array_copy_on_miss(self) -> None:
+        import numpy as np
+
+        class UnreadablePrompt:
+            def __len__(self) -> int:
+                return 32000
+
+            def __iter__(self):
+                raise AssertionError("origin_input_ids must not be iterated on decode")
+
+        worker = FakeWorker()
+        integration._worker_init(initialize_worker, worker)
+        integration._register_control(
+            worker,
+            {
+                "op": "replace",
+                "request_id": "req-1",
+                "drafts": [
+                    {
+                        "token_ids": [20, 21],
+                        "boundary_token_ids": [10],
+                        "prompt_token_count": 32000,
+                    }
+                ],
+            },
+        )
+        orig_tokens = np.zeros(4, dtype=np.int32)
+        orig_mask = np.zeros(16, dtype=np.bool_)
+        batch_miss = SimpleNamespace(
+            reqs=[SimpleNamespace(rid="req-1", origin_input_ids=UnreadablePrompt(), output_ids=[1, 2, 3])]
+        )
+        out_tokens, out_mask = integration._prepare_draft_tokens(
+            lambda _w, _b: (orig_tokens, orig_mask), worker, batch_miss
+        )
+        self.assertIs(out_tokens, orig_tokens)
+        self.assertIs(out_mask, orig_mask)
+
+        batch_hit = SimpleNamespace(
+            reqs=[SimpleNamespace(rid="req-1", origin_input_ids=UnreadablePrompt(), output_ids=[1, 10])]
+        )
+        hit_tokens, _ = integration._prepare_draft_tokens(
+            lambda _w, _b: (orig_tokens, orig_mask), worker, batch_hit
+        )
+        self.assertEqual(hit_tokens[:2].tolist(), [20, 21])
+
 
 if __name__ == "__main__":
     unittest.main()

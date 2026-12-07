@@ -965,6 +965,23 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stats["matched_calls"], 2)
         self.assertAlmostEqual(stats["minimum"], -0.05)
 
+    async def test_candidate_bundle_builder_caches_repeated_candidate_tokenization(self) -> None:
+        calls = 0
+
+        def counting_encode(text: str) -> list[int]:
+            nonlocal calls
+            calls += 1
+            return encode(text)
+
+        builder = CandidateBundleBuilder(tokenizer=counting_encode)
+        payload = candidate_payload()
+        first = await builder.build(payload)
+        calls_after_first = calls
+        second = await builder.build({**payload, "request_id": "actor-request-2"})
+        self.assertEqual(calls, calls_after_first)
+        self.assertEqual(second.drafts[0].token_ids, first.drafts[0].token_ids)
+        self.assertEqual(second.drafts[0].request_id, "actor-request-2")
+
 
 def candidate_payload():
     return {

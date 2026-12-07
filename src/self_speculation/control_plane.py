@@ -166,6 +166,11 @@ class CandidateBundleBuilder:
     formatter_registry: ToolCallFormatterRegistry = field(
         default_factory=default_tool_call_formatter_registry
     )
+    max_cached_drafts: int = 512
+    _draft_cache: dict[
+        tuple[object, ...],
+        tuple[str, tuple[int, ...], DraftBoundary | None],
+    ] = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.max_candidates <= 0:
@@ -174,6 +179,8 @@ class CandidateBundleBuilder:
             raise ValueError("max_draft_tokens must be positive")
         if not self.default_format.strip():
             raise ValueError("default_format must not be empty")
+        if self.max_cached_drafts < 0:
+            raise ValueError("max_cached_drafts must be non-negative")
 
     async def build(self, payload: Mapping[str, Any]) -> DraftBundle:
         request_id = str(payload.get("request_id") or "").strip()
@@ -298,12 +305,63 @@ class CandidateBundleBuilder:
             }
             if action_identity is not None:
                 metadata["action_identity"] = action_identity
-            draft = await builder.build_for_request(
-                (call,),
-                request_id=request_id,
-                prompt_token_count=prompt_token_count,
-                metadata=metadata,
-            )
+            cache_key: tuple[object, ...] | None = None
+            if self.max_cached_drafts > 0:
+                try:
+                    args_key = json.dumps(
+                        call.arguments,
+                        ensure_ascii=False,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    )
+                except (TypeError, ValueError):
+                    args_key = None
+                if args_key is not None:
+                    resolved_boundary = (
+                        boundary_text
+                        if boundary_text is not None
+                        else (
+                            resolution.profile.boundary_text
+                            if resolution is not None
+                            else None
+                        )
+                    )
+                    cache_key = (
+                        format_name,
+                        resolved_boundary,
+                        max_draft_tokens,
+                        resolution is not None,
+                        name,
+                        args_key,
+                    )
+            cached = self._draft_cache.get(cache_key) if cache_key is not None else None
+            if cached is not None:
+                text, token_ids, cached_boundary = cached
+                draft = DraftRequest(
+                    request_id=request_id,
+                    text=text,
+                    token_ids=token_ids,
+                    boundary=cached_boundary,
+                    prompt_token_count=prompt_token_count,
+                    tool_calls=(call,),
+                    metadata=metadata,
+                )
+            else:
+                draft = await builder.build_for_request(
+                    (call,),
+                    request_id=request_id,
+                    prompt_token_count=prompt_token_count,
+                    metadata=metadata,
+                )
+                if cache_key is not None:
+                    self._draft_cache.pop(cache_key, None)
+                    self._draft_cache[cache_key] = (
+                        draft.text,
+                        draft.token_ids,
+                        draft.boundary,
+                    )
+                    while len(self._draft_cache) > self.max_cached_drafts:
+                        del self._draft_cache[next(iter(self._draft_cache))]
             drafts.append(draft)
         return DraftBundle(
             request_id=request_id,

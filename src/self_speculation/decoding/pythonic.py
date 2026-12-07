@@ -79,6 +79,8 @@ class PythonicToolCallParser:
         return None
 
     def parse(self, text: str) -> tuple[ToolCall, ...]:
+        if ")" not in text:
+            return ()
         expression = self._expression(text)
         if not expression:
             return ()
