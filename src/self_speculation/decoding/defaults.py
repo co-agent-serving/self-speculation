@@ -23,6 +23,10 @@ def default_parser_registry() -> ParserRegistry:
     registry.register("deepseek_dsml", DeepSeekDsmlToolCallParser)
     registry.register("deepseek_v3", DeepSeekV3ToolCallParser)
     registry.register("qwen_xml", QwenXmlToolCallParser)
+    registry.register(
+        "qwen4_xml",
+        lambda: QwenXmlToolCallParser(name="qwen4_xml", unescape_entities=False),
+    )
     registry.register("tagged_json", tagged_json_parser)
     registry.register("mistral_json", mistral_json_parser)
     registry.register("llama_json", llama_json_parser)

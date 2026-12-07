@@ -89,6 +89,20 @@ class DraftFormatterTest(unittest.TestCase):
         self.assertEqual(len(decoded), 1)
         self.assertEqual(decoded[0].arguments, original.arguments)
 
+    def test_qwen4_xml_preserves_raw_shell_and_entity_text(self) -> None:
+        cmd = "git status && ls -la > /tmp/out.txt # &lt;raw&gt;"
+        original = ToolCall("bash", {"command": cmd}, format="qwen4_xml")
+        body = format_tool_call_draft((original,))
+        self.assertIn(cmd, body)
+        self.assertTrue(body.endswith("\n</function>\n"))
+        decoded = tuple(
+            default_decoder("qwen4_xml").feed(
+                StreamChunk(text=f"<tool_call>{body}</tool_call>")
+            )
+        )
+        self.assertEqual(len(decoded), 1)
+        self.assertEqual(decoded[0].arguments, {"command": cmd})
+
     def test_profile_probe_and_serialized_body_share_the_same_framing(self) -> None:
         registry = default_profile_registry()
         for profile_name in registry.names():

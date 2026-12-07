@@ -45,13 +45,17 @@ class QwenXmlToolCallParser:
     """Decode ``<function=...><parameter=...>`` branches."""
 
     name: str = "qwen_xml"
+    unescape_entities: bool = True
 
     def parse(self, text: str) -> tuple[ToolCall, ...]:
         if "</function>" not in text and not _FUNCTION_CLOSE_RE.search(text):
             return ()
         calls: list[ToolCall] = []
         for index, match in enumerate(_FUNCTION_RE.finditer(text)):
-            function_name = unescape(match.group(1)).strip()
+            raw_name = match.group(1)
+            function_name = (
+                unescape(raw_name) if self.unescape_entities else raw_name
+            ).strip()
             if not function_name:
                 continue
             body = match.group(2)
@@ -72,12 +76,16 @@ class QwenXmlToolCallParser:
             arguments: dict[str, str] = {}
             malformed = False
             for parameter in parameters:
-                parameter_name = unescape(parameter.group(1)).strip()
+                raw_param = parameter.group(1)
+                parameter_name = (
+                    unescape(raw_param) if self.unescape_entities else raw_param
+                ).strip()
                 if not parameter_name or parameter_name in arguments:
                     malformed = True
                     break
-                arguments[parameter_name] = unescape(
-                    _trim_wrapping_newline(parameter.group(2))
+                value = _trim_wrapping_newline(parameter.group(2))
+                arguments[parameter_name] = (
+                    unescape(value) if self.unescape_entities else value
                 )
             if malformed:
                 continue

@@ -463,7 +463,7 @@ def _coerce_tool_call_arguments(
 ) -> tuple[ToolCall, ...]:
     schemas = (
         _tool_parameter_schemas(tools)
-        if format_name == "qwen_xml" and tools
+        if format_name in ("qwen_xml", "qwen4_xml") and tools
         else {}
     )
     normalized: list[ToolCall] = []

@@ -76,6 +76,9 @@ _TOOL_CALL_SYNTAXES = {
     "qwen_xml": ToolCallSyntax(
         "<tool_call>", "<tool_call>\n<function=", "</tool_call>"
     ),
+    "qwen4_xml": ToolCallSyntax(
+        "<tool_call>", "<tool_call>\n", "</tool_call>"
+    ),
     "deepseek_dsml": ToolCallSyntax(
         "<｜DSML｜tool_calls>",
         '<｜DSML｜tool_calls>\n<｜DSML｜invoke name="',
@@ -124,6 +127,16 @@ def _qwen_function(call: ToolCall) -> str:
     return body + "\n</function>"
 
 
+def _qwen4_function(call: ToolCall) -> str:
+    parts = [f"<function={call.name}>\n"]
+    arguments = call.arguments if isinstance(call.arguments, dict) else {"value": call.arguments}
+    for key, value in arguments.items():
+        rendered = value if isinstance(value, str) else _json(value)
+        parts.append(f"<parameter={key}>\n{rendered}\n</parameter>\n")
+    parts.append("</function>\n")
+    return "".join(parts)
+
+
 def _dsml_invoke(call: ToolCall) -> str:
     call_id = f' id="{escape(call.call_id, quote=True)}"' if call.call_id else ""
     body = f'<｜DSML｜invoke name="{escape(call.name, quote=True)}"{call_id}>'
@@ -166,6 +179,9 @@ def format_tool_call_draft(tool_calls: tuple[ToolCall, ...]) -> str:
     if format_name == "qwen_xml":
         bodies = [_qwen_function(call) for call in tool_calls]
         return "\n" + ("</tool_call>\n<tool_call>\n").join(bodies)
+    if format_name == "qwen4_xml":
+        bodies = [_qwen4_function(call) for call in tool_calls]
+        return "\n" + ("</tool_call>\n<tool_call>\n").join(bodies)
     if format_name == "deepseek_dsml":
         return "\n" + "\n".join(_dsml_invoke(call) for call in tool_calls)
     if format_name == "deepseek_v3":
@@ -186,6 +202,7 @@ def default_tool_call_formatter_registry() -> ToolCallFormatterRegistry:
     for name in (
         "tagged_json",
         "qwen_xml",
+        "qwen4_xml",
         "deepseek_dsml",
         "deepseek_v3",
         "mistral_json",

@@ -848,7 +848,7 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
             async def stream(self, request: InferenceRequest) -> AsyncIterator[StreamChunk]:
                 self.requests.append(request)
                 yield StreamChunk(
-                    text="read>\n<parameter=path>\nfoo.py\n</parameter>\n<parameter=offset>\n10\n</parameter>\n<parameter=limit>\n50\n</parameter>\n</function>\n</tool_call>",
+                    text="<function=read>\n<parameter=path>\nfoo.py\n</parameter>\n<parameter=offset>\n10\n</parameter>\n<parameter=limit>\n50\n</parameter>\n</function>\n</tool_call>",
                     usage={"prompt_tokens": 20, "cache_read_tokens": 16},
                 )
 
@@ -899,7 +899,7 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second.metadata["profile"]["profile"]["id"], "qwen4_xml")
         self.assertEqual(
             engine.requests[0].prompt,
-            "<|im_start|>assistant\n<think>think</think><tool_call>\n<function=",
+            "<|im_start|>assistant\n<think>think</think><tool_call>\n",
         )
         runner.evict_cached_base("qwen4-req")
 
