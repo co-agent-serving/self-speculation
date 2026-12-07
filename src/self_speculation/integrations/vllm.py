@@ -28,6 +28,7 @@ from ..drafts import (
 
 
 _HOOK_MARKER = "_self_speculation_request_id_hook"
+_SPECULATOR_HOOK_MARKER = "_self_speculation_v2_speculator_hook"
 _RPC_MARKER = "_self_speculation_worker_rpc"
 _OVERLAY_ATTR = "_self_speculation_boundary_overlay"
 REGISTER_DRAFT_BUNDLE_RPC = "self_speculation_register_draft_bundle"
@@ -55,27 +56,63 @@ def _inject_window_from_env() -> int:
 
 
 def _runner_spec_token_limit(runner: Any) -> int:
+    direct = getattr(runner, "num_speculative_steps", None)
+    if isinstance(direct, int) and direct > 0:
+        return direct
     for holder in (
         getattr(getattr(runner, "vllm_config", None), "speculative_config", None),
         getattr(runner, "speculative_config", None),
         getattr(runner, "drafter", None),
+        getattr(runner, "speculator", None),
     ):
         if holder is None:
             continue
-        for attr in ("num_speculative_tokens", "k"):
+        for attr in ("num_speculative_tokens", "num_speculative_steps", "k"):
             value = getattr(holder, attr, None)
             if isinstance(value, int) and value > 0:
                 return value
     return 0
 
 
+def _install_v2_speculator_overlay(runner: Any, overlay: "VLLMBoundaryOverlay") -> bool:
+    speculator = getattr(runner, "speculator", None)
+    if speculator is None:
+        return False
+    if getattr(speculator, _SPECULATOR_HOOK_MARKER, False):
+        return False
+    original = getattr(speculator, "propose", None)
+    if not callable(original):
+        return False
+
+    @wraps(original)
+    def propose_with_overlay(*args: Any, **kwargs: Any) -> Any:
+        result = original(*args, **kwargs)
+        if kwargs.get("dummy_run") or not overlay.store.has_active_requests:
+            return result
+        input_batch = (
+            kwargs["input_batch"]
+            if "input_batch" in kwargs
+            else (args[0] if args else None)
+        )
+        if input_batch is None:
+            return result
+        return overlay.apply_v2(runner, input_batch, result)
+
+    setattr(speculator, "propose", propose_with_overlay)
+    setattr(speculator, _SPECULATOR_HOOK_MARKER, True)
+    return True
+
+
 def _worker_proposer(worker: Any) -> Any | None:
     runner = getattr(worker, "model_runner", None)
     proposer = getattr(runner, "drafter", None)
-    if proposer is None:
-        return None
-    if hasattr(proposer, "register_draft_bundle"):
+    if proposer is not None and hasattr(proposer, "register_draft_bundle"):
         return proposer
+    speculator = getattr(runner, "speculator", None)
+    if speculator is not None and hasattr(speculator, "register_draft_bundle"):
+        return speculator
+    if proposer is None and speculator is None:
+        return None
     overlay = getattr(runner, _OVERLAY_ATTR, None)
     if overlay is not None:
         return overlay
@@ -86,26 +123,38 @@ def _worker_proposer(worker: Any) -> Any | None:
     setattr(runner, _OVERLAY_ATTR, overlay)
     if hasattr(type(runner), "propose_draft_token_ids"):
         install_vllm_request_id_hook(type(runner))
+    elif speculator is not None:
+        _install_v2_speculator_overlay(runner, overlay)
     return overlay
 
 
 def _worker_prompt_token_count(runner: Any, request_id: str) -> int:
     requests = getattr(runner, "requests", None)
     request_state = requests.get(request_id) if isinstance(requests, Mapping) else None
-    if request_state is None:
-        raise VLLMIntegrationError(
-            f"active vLLM request state not found for {request_id!r}"
-        )
-    count = getattr(request_state, "num_prompt_tokens", None)
-    if count is not None:
-        return int(count)
-    prompt_token_ids = getattr(request_state, "prompt_token_ids", None)
-    if prompt_token_ids is not None:
-        return len(prompt_token_ids)
-    prompt_embeds = getattr(request_state, "prompt_embeds", None)
-    shape = getattr(prompt_embeds, "shape", None)
-    if shape:
-        return int(shape[0])
+    if request_state is not None:
+        count = getattr(request_state, "num_prompt_tokens", None)
+        if count is not None:
+            return int(count)
+        prompt_token_ids = getattr(request_state, "prompt_token_ids", None)
+        if prompt_token_ids is not None:
+            return len(prompt_token_ids)
+        prompt_embeds = getattr(request_state, "prompt_embeds", None)
+        shape = getattr(prompt_embeds, "shape", None)
+        if shape:
+            return int(shape[0])
+    req_states = getattr(runner, "req_states", None)
+    req_map = getattr(req_states, "req_id_to_index", None)
+    if isinstance(req_map, Mapping) and request_id in req_map:
+        req_idx = int(req_map[request_id])
+        prompt_len = getattr(req_states, "prompt_len", None)
+        np_arr = getattr(prompt_len, "np", None)
+        if np_arr is not None:
+            return int(np_arr[req_idx])
+        gpu_arr = getattr(prompt_len, "gpu", None)
+        if gpu_arr is not None:
+            return int(gpu_arr[req_idx].item())
+        if prompt_len is not None:
+            return int(prompt_len[req_idx])
     raise VLLMIntegrationError(
         f"prompt length is unavailable for active request {request_id!r}"
     )
@@ -113,6 +162,9 @@ def _worker_prompt_token_count(runner: Any, request_id: str) -> int:
 
 def _worker_request_id(runner: Any, external_request_id: str) -> str:
     requests = getattr(runner, "requests", None)
+    if not isinstance(requests, Mapping):
+        req_states = getattr(runner, "req_states", None)
+        requests = getattr(req_states, "req_id_to_index", None)
     if not isinstance(requests, Mapping):
         raise VLLMIntegrationError("active vLLM request mapping is unavailable")
     if external_request_id in requests:
@@ -151,6 +203,7 @@ _DEFAULT_WORKER_TARGETS: tuple[tuple[str, str], ...] = (
 )
 _DEFAULT_RUNNER_TARGETS: tuple[tuple[str, str], ...] = (
     ("vllm.v1.worker.gpu_model_runner", "GPUModelRunner"),
+    ("vllm.v1.worker.gpu.model_runner", "GPUModelRunner"),
     ("vllm_ascend.worker.model_runner_v1", "NPUModelRunner"),
     ("vllm_ascend.worker.v2.model_runner", "NPUModelRunner"),
     ("vllm_ascend.worker.model_runner", "NPUModelRunner"),
@@ -1014,6 +1067,62 @@ class VLLMBoundaryOverlay(_VLLMDraftState):
                 except (AttributeError, TypeError):
                     pass
         return result
+
+    def apply_v2(self, runner: Any, input_batch: Any, result: Any) -> Any:
+        """Overlay D3 boundary drafts onto vLLM V2 (0.34+) speculator output."""
+        if result is None or not self.store.has_active_requests:
+            return result
+        request_ids = getattr(input_batch, "req_ids", None)
+        req_states = getattr(runner, "req_states", None)
+        if request_ids is None or req_states is None:
+            return result
+        req_map = getattr(req_states, "req_id_to_index", None)
+        all_token_ids = getattr(req_states, "all_token_ids", None)
+        total_len = getattr(req_states, "total_len", None)
+        if not isinstance(req_map, Mapping) or all_token_ids is None or total_len is None:
+            return result
+        shape = getattr(result, "shape", None)
+        batch_size = len(request_ids)
+        if shape is None or len(shape) != 2 or int(shape[0]) != batch_size:
+            return result
+        width = min(self.k, int(shape[1]))
+        if width <= 0:
+            return result
+        store = self.store
+        matched_rows: list[tuple[int, str, int]] = []
+        for batch_index, raw_id in enumerate(request_ids):
+            request_id = raw_id if isinstance(raw_id, str) else str(raw_id)
+            if not store.has_request(request_id):
+                continue
+            state_idx = req_map.get(request_id)
+            if state_idx is None:
+                continue
+            matched_rows.append((batch_index, request_id, int(state_idx)))
+        if not matched_rows:
+            return result
+        tokens_buf = getattr(all_token_ids, "gpu", all_token_ids)
+        total_len_buf = getattr(total_len, "gpu", total_len)
+        state_indices = [state_idx for _, _, state_idx in matched_rows]
+        if hasattr(total_len_buf, "tolist"):
+            lengths = total_len_buf[state_indices].tolist()
+        else:
+            lengths = [int(total_len_buf[idx]) for idx in state_indices]
+        items = [
+            (batch_index, request_id, tokens_buf[state_idx], int(seq_len))
+            for (batch_index, request_id, state_idx), seq_len in zip(
+                matched_rows, lengths
+            )
+            if int(seq_len) > 0
+        ]
+        if not items:
+            return result
+        updates = [
+            (row_index, proposal.token_ids)
+            for row_index, proposal in store.offer_batch(items, max_tokens=width)
+        ]
+        if not updates:
+            return result
+        return _apply_2d_overlay(result, updates, width)
 
 
 class VLLMBoundaryProposer(_VLLMDraftState):

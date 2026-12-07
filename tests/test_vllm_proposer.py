@@ -598,6 +598,48 @@ class VLLMHTTPRoutesTest(unittest.IsolatedAsyncioTestCase):
         overlay.apply(worker.model_runner, wrapper)
         self.assertEqual(wrapper.draft_token_ids[0, :2].tolist(), [31, 32])
 
+    def test_overlays_boundary_drafts_on_vllm_v2_speculator_runner(self) -> None:
+        import numpy as np
+
+        class FakeSpeculator:
+            def propose(self, input_batch, *, dummy_run=False):
+                return np.asarray([[1, 2, 3], [4, 5, 6]], dtype=np.int64)
+
+        class FakeV2Runner:
+            def __init__(self) -> None:
+                self.num_speculative_steps = 3
+                self.speculator = FakeSpeculator()
+                self.req_states = SimpleNamespace(
+                    req_id_to_index={"chatcmpl-actor-1": 1, "other": 0},
+                    prompt_len=SimpleNamespace(np=np.asarray([2, 2], dtype=np.int32)),
+                    total_len=SimpleNamespace(gpu=np.asarray([3, 3], dtype=np.int32)),
+                    all_token_ids=SimpleNamespace(
+                        gpu=np.asarray(
+                            [[90, 91, 5, 0, 0], [90, 91, 10, 0, 0]], dtype=np.int32
+                        )
+                    ),
+                )
+
+        class V2Worker:
+            pass
+
+        worker = V2Worker()
+        worker.model_runner = FakeV2Runner()
+        install_vllm_worker_rpc(V2Worker)
+        reg = worker.self_speculation_register_draft_bundle(
+            "actor", [[20, 21, 22, 23]], [[10]], None, None
+        )
+        self.assertTrue(reg["registered"])
+        batch = SimpleNamespace(req_ids=["other", "chatcmpl-actor-1"])
+        # dummy_run (CUDA graph capture) must bypass overlay cleanly
+        dummy = worker.model_runner.speculator.propose(batch, dummy_run=True)
+        self.assertEqual(dummy.tolist(), [[1, 2, 3], [4, 5, 6]])
+        # real decode step overlays row 1 only
+        real = worker.model_runner.speculator.propose(batch)
+        self.assertEqual(real.tolist(), [[1, 2, 3], [20, 21, 22]])
+        cleared = worker.self_speculation_clear_draft("actor")
+        self.assertTrue(cleared["removed"])
+
 
 if __name__ == "__main__":
     unittest.main()
