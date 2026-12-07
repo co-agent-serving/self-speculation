@@ -509,7 +509,10 @@ class SnapshotForkRunner:
     prompt_renderers: Mapping[str, PromptRenderer] = field(default_factory=dict)
     prompt_token_id_renderer: Any = None
     max_cached_bases: int = 256
-    _base_cache: dict[tuple[str, str], tuple[Any, str]] = field(
+    _base_cache: dict[tuple[str, str], tuple[InferenceRequest, Any, str]] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _request_cache: dict[str, InferenceRequest] = field(
         default_factory=dict, init=False, repr=False
     )
 
@@ -521,8 +524,26 @@ class SnapshotForkRunner:
         validate_fork_cache(self.engine, self.cache_policy)
 
     def evict_cached_base(self, request_id: str) -> None:
+        self._request_cache.pop(request_id, None)
         for key in [k for k in self._base_cache if k[0] == request_id]:
             self._base_cache.pop(key, None)
+
+    def _resolve_actor_request(
+        self,
+        request_id: str,
+        payload: Mapping[str, Any],
+        context: Mapping[str, Any],
+    ) -> InferenceRequest:
+        cached = self._request_cache.get(request_id)
+        if not context and cached is not None:
+            return cached
+        actor_request = _actor_request(request_id, payload, context)
+        if self.max_cached_bases > 0:
+            self._request_cache.pop(request_id, None)
+            self._request_cache[request_id] = actor_request
+            while len(self._request_cache) > self.max_cached_bases:
+                del self._request_cache[next(iter(self._request_cache))]
+        return actor_request
 
     async def _render_base_cached(
         self,
@@ -536,19 +557,21 @@ class SnapshotForkRunner:
                 actor_request, prompt_renderer=renderer
             )
         cache_key = (actor_request.request_id, renderer_key)
+        cached = self._base_cache.get(cache_key)
+        if cached is not None and cached[0] is actor_request:
+            return cached[2]
         signature = (
             actor_request.model,
             actor_request.messages,
             actor_request.tools,
         )
-        cached = self._base_cache.get(cache_key)
-        if cached is not None and cached[0] == signature:
-            return cached[1]
+        if cached is not None and cached[1] == signature:
+            return cached[2]
         base_prompt = await render_fork_base(
             actor_request, prompt_renderer=renderer
         )
         self._base_cache.pop(cache_key, None)
-        self._base_cache[cache_key] = (signature, base_prompt)
+        self._base_cache[cache_key] = (actor_request, signature, base_prompt)
         while len(self._base_cache) > self.max_cached_bases:
             del self._base_cache[next(iter(self._base_cache))]
         return base_prompt
@@ -561,6 +584,8 @@ class SnapshotForkRunner:
         context = payload.get("context")
         snapshot_payload = payload.get("snapshot")
         options = payload.get("options") or {}
+        if context is None:
+            context = {}
         if not isinstance(context, Mapping):
             raise ValueError("context must be an object")
         if not isinstance(snapshot_payload, Mapping):
@@ -568,7 +593,7 @@ class SnapshotForkRunner:
         if not isinstance(options, Mapping):
             raise ValueError("options must be an object")
 
-        actor_request = _actor_request(request_id, payload, context)
+        actor_request = self._resolve_actor_request(request_id, payload, context)
         snapshot = StreamSnapshot(
             generated_text=str(snapshot_payload.get("generated_text") or ""),
             content=str(snapshot_payload.get("content") or ""),
@@ -608,7 +633,7 @@ class SnapshotForkRunner:
             str(forced_prefix_value) if forced_prefix_value is not None else None
         )
         max_tokens = _positive_integer(
-            options.get("max_tokens"), field="max_tokens", fallback=128
+            options.get("max_tokens"), field="max_tokens", fallback=256
         )
         temperature = float(options.get("temperature", 0.0))
         if temperature < 0:
@@ -995,8 +1020,20 @@ class SelfSpeculationControlPlane:
         async with state.lock:
             self._ensure_open(request_id, state)
             state.self_draft = draft
-            combined = self._combined(draft.request_id, state)
-            receipt = await self.feedback.submit(combined)
+            combined = self._combined(
+                draft.request_id, state, wait_for_active=False
+            )
+            try:
+                receipt = await self.feedback.submit(combined)
+            except Exception as error:
+                if not _is_request_not_active_error(error):
+                    raise
+                receipt = DraftReceipt(
+                    request_id=draft.request_id,
+                    registered=False,
+                    draft_token_count=len(draft.token_ids),
+                    details={"d3_skipped": "request_not_active"},
+                )
             return _receipt_with_bundle_observation(receipt, combined)
 
     async def clear(
@@ -1038,7 +1075,12 @@ class SelfSpeculationControlPlane:
             )
 
     @staticmethod
-    def _combined(request_id: str, state: _ControlState) -> DraftBundle:
+    def _combined(
+        request_id: str,
+        state: _ControlState,
+        *,
+        wait_for_active: bool = True,
+    ) -> DraftBundle:
         drafts = list(state.external.drafts if state.external is not None else ())
         if state.self_draft is not None:
             drafts.append(state.self_draft)
@@ -1054,10 +1096,13 @@ class SelfSpeculationControlPlane:
                 distinct[position] = _merge_draft_metadata(
                     distinct[position], draft
                 )
+        metadata: dict[str, Any] = {"sources": "unified"}
+        if not wait_for_active:
+            metadata["wait_for_active"] = False
         return DraftBundle(
             request_id=request_id,
             drafts=tuple(distinct),
-            metadata={"sources": "unified"},
+            metadata=metadata,
         )
 
 
@@ -1143,7 +1188,10 @@ def install_self_speculation_routes(
                     runner is not None and runner.engine.capabilities.logprobs
                 ),
                 "provider": bool(provider),
-            }
+            },
+            "cached_context": bool(
+                runner is not None and runner.max_cached_bases > 0
+            ),
         }
 
     add_api_route(prefix + "/candidates", candidates, methods=["POST"])
@@ -1194,6 +1242,13 @@ def _actor_request(
         tools=tuple(raw_tools),
         request_id=request_id,
     )
+
+
+def _is_request_not_active_error(error: Exception) -> bool:
+    response = getattr(error, "response", None)
+    if getattr(response, "status_code", None) == 409:
+        return True
+    return type(error).__name__ == "VLLMRequestNotActiveError"
 
 
 def _payload_request_id(payload: Mapping[str, Any]) -> str:

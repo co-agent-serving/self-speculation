@@ -653,8 +653,11 @@ def install_vllm_http_routes(
                 metadata=dict(payload.get("metadata") or {}),
             )
             current_feedback = await feedback()
-            receipt = await when_request_active(
-                lambda: current_feedback.submit(bundle)
+            wait_for_active = bundle.metadata.get("wait_for_active", True) is not False
+            receipt = (
+                await when_request_active(lambda: current_feedback.submit(bundle))
+                if wait_for_active
+                else await current_feedback.submit(bundle)
             )
         except (TypeError, ValueError) as error:
             raise HTTPException(status_code=422, detail=str(error)) from error

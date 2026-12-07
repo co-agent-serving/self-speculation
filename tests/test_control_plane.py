@@ -894,14 +894,46 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         }
         first = await runner.run(payload)
         second = await runner.run({**payload, "snapshot": {"generated_text": "think more", "reasoning": "think more", "attempt": 2}})
+        third = await runner.run({**payload, "context": {}, "snapshot": {"generated_text": "think final", "reasoning": "think final", "attempt": 3}})
         self.assertEqual(renders, 1)
         self.assertEqual(first.tool_calls[0].arguments, {"path": "foo.py", "offset": 10, "limit": 50})
         self.assertEqual(second.metadata["profile"]["profile"]["id"], "qwen4_xml")
+        self.assertEqual(third.tool_calls[0].arguments, {"path": "foo.py", "offset": 10, "limit": 50})
         self.assertEqual(
             engine.requests[0].prompt,
             "<|im_start|>assistant\n<think>think</think><tool_call>\n",
         )
         runner.evict_cached_base("qwen4-req")
+
+    async def test_fork_preserves_d1_calls_when_d3_feedback_returns_409(self) -> None:
+        class ConflictFeedback:
+            name = "conflict-feedback"
+
+            def __init__(self) -> None:
+                self.seen_metadata: list[dict] = []
+
+            async def submit(self, bundle: DraftBundle) -> DraftReceipt:
+                self.seen_metadata.append(dict(bundle.metadata))
+                req = httpx.Request("POST", "http://vllm/self-speculation/draft-bundles")
+                resp = httpx.Response(409, request=req)
+                raise httpx.HTTPStatusError("409 Conflict", request=req, response=resp)
+
+            async def clear(self, request_id: str) -> None:
+                return None
+
+        feedback = ConflictFeedback()
+        plane = SelfSpeculationControlPlane(
+            feedback,
+            CandidateBundleBuilder(tokenizer=encode),
+            fork_runner=SnapshotForkRunner(ForkEngine(), encode),
+        )
+        receipt = await plane.fork(fork_payload())
+        self.assertFalse(receipt.registered)
+        self.assertEqual(receipt.details.get("d3_skipped"), "request_not_active")
+        self.assertEqual(feedback.seen_metadata[0].get("wait_for_active"), False)
+        cands = receipt.details["bundle"]["candidates"]
+        self.assertEqual(len(cands), 1)
+        self.assertEqual(cands[0]["tool_calls"][0]["name"], "write")
 
     async def test_clear_cancels_inflight_fork_and_exposes_capabilities(self) -> None:
         cancelled = asyncio.Event()
