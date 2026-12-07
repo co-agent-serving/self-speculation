@@ -71,6 +71,7 @@ class LlamaCppBoundaryDraftModel:
         self._local = threading.local()
         self.proposal_count = 0
         self.proposed_tokens = 0
+        self._empty: Any = None
 
     @property
     def active_request_id(self) -> str | None:
@@ -94,12 +95,22 @@ class LlamaCppBoundaryDraftModel:
     def __call__(self, input_ids: Any, /, **kwargs: Any) -> Any:
         del kwargs
         np = _numpy()
+        empty = self._empty
+        if empty is None:
+            empty = np.array([], dtype=np.intc)
+            self._empty = empty
         request_id = self.active_request_id
-        if request_id is None:
-            return np.array([], dtype=np.intc)
-        sequence = input_ids.tolist()
-        if sequence and isinstance(sequence[0], list):
-            raise ValueError("llama.cpp boundary drafts require one token sequence")
+        if request_id is None or not self.store.has_request(request_id):
+            return empty
+        ndim = getattr(input_ids, "ndim", None)
+        if ndim is not None:
+            if int(ndim) != 1:
+                raise ValueError("llama.cpp boundary drafts require one token sequence")
+            sequence = input_ids
+        else:
+            sequence = input_ids.tolist()
+            if sequence and isinstance(sequence[0], list):
+                raise ValueError("llama.cpp boundary drafts require one token sequence")
         proposal = self.store.offer(
             request_id,
             sequence,
@@ -107,7 +118,7 @@ class LlamaCppBoundaryDraftModel:
             max_tokens=self.max_tokens,
         )
         if proposal is None:
-            return np.array([], dtype=np.intc)
+            return empty
         self.proposal_count += 1
         self.proposed_tokens += len(proposal.token_ids)
         return np.asarray(proposal.token_ids, dtype=np.intc)

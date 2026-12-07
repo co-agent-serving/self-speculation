@@ -261,15 +261,20 @@ class OpenAICompatibleEngine:
         return self.chat_completions_url, body
 
     def _chunk(self, payload: Mapping[str, Any]) -> StreamChunk | None:
-        choice = next(
-            (
-                item
-                for item in payload.get("choices") or ()
-                if isinstance(item, Mapping)
-                and int(item.get("index", 0)) == self.choice_index
-            ),
-            None,
-        )
+        choices = payload.get("choices") or ()
+        choice: Mapping[str, Any] | None = None
+        if len(choices) == 1:
+            first = choices[0]
+            if isinstance(first, Mapping) and int(first.get("index", 0)) == self.choice_index:
+                choice = first
+        elif choices:
+            for item in choices:
+                if (
+                    isinstance(item, Mapping)
+                    and int(item.get("index", 0)) == self.choice_index
+                ):
+                    choice = item
+                    break
         usage = _usage(payload.get("usage"))
         if choice is None:
             return StreamChunk(usage=usage, raw=payload) if usage else None

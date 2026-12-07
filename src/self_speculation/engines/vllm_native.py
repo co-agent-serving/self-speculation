@@ -158,7 +158,8 @@ class VLLMNativeEngine:
             )
         )
         previous_text = ""
-        previous_ids: tuple[int, ...] = ()
+        previous_ids: list[int] = []
+        completion_tokens = 0
         completed = False
         exhausted = False
         try:
@@ -168,34 +169,45 @@ class VLLMNativeEngine:
                     continue
                 output = outputs[self.choice_index]
                 text = str(getattr(output, "text", ""))
-                token_ids = tuple(int(item) for item in getattr(output, "token_ids", ()))
+                raw_ids = getattr(output, "token_ids", ())
+                token_ids = tuple(int(item) for item in raw_ids)
 
-                cumulative = output_mode == "cumulative"
-                if output_mode == "auto":
-                    cumulative = (
-                        bool(previous_text)
-                        and text.startswith(previous_text)
-                        or bool(previous_ids)
-                        and token_ids[: len(previous_ids)] == previous_ids
-                    )
-                if cumulative:
-                    delta_text = (
-                        text[len(previous_text) :]
-                        if text.startswith(previous_text)
-                        else text
-                    )
-                    delta_ids = (
-                        token_ids[len(previous_ids) :]
-                        if token_ids[: len(previous_ids)] == previous_ids
-                        else token_ids
-                    )
-                    previous_text = text
-                    previous_ids = token_ids
-                else:
+                if output_mode == "delta":
                     delta_text = text
                     delta_ids = token_ids
-                    previous_text += text
-                    previous_ids += token_ids
+                    completion_tokens += len(token_ids)
+                else:
+                    cumulative = output_mode == "cumulative"
+                    if output_mode == "auto":
+                        cumulative = (
+                            bool(previous_text)
+                            and text.startswith(previous_text)
+                            or bool(previous_ids)
+                            and len(token_ids) >= len(previous_ids)
+                            and list(token_ids[: len(previous_ids)]) == previous_ids
+                        )
+                    if cumulative:
+                        delta_text = (
+                            text[len(previous_text) :]
+                            if text.startswith(previous_text)
+                            else text
+                        )
+                        prev_len = len(previous_ids)
+                        delta_ids = (
+                            token_ids[prev_len:]
+                            if len(token_ids) >= prev_len
+                            and list(token_ids[:prev_len]) == previous_ids
+                            else token_ids
+                        )
+                        previous_text = text
+                        previous_ids = list(token_ids)
+                        completion_tokens = len(previous_ids)
+                    else:
+                        delta_text = text
+                        delta_ids = token_ids
+                        previous_text += text
+                        previous_ids.extend(token_ids)
+                        completion_tokens = len(previous_ids)
 
                 finished = bool(getattr(request_output, "finished", False))
                 finish_reason = getattr(output, "finish_reason", None)
@@ -211,8 +223,8 @@ class VLLMNativeEngine:
                     finish_reason=finish_reason,
                     usage={
                         "prompt_tokens": len(prompt_ids),
-                        "completion_tokens": len(previous_ids),
-                        "total_tokens": len(prompt_ids) + len(previous_ids),
+                        "completion_tokens": completion_tokens,
+                        "total_tokens": len(prompt_ids) + completion_tokens,
                         **(
                             {"cache_read_tokens": int(cached_tokens)}
                             if cached_tokens is not None
