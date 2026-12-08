@@ -1313,6 +1313,26 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(engine.requests), 1)
         self.assertTrue(engine.requests[0].prompt.startswith("PREWARMED_ZERO_CHUNK"))
 
+    async def test_max_calls_one_sets_vllm_stop_sequence_with_include_stop_str(self) -> None:
+        class RecordingVLLMEngine(ForkEngine):
+            name = "vllm"
+
+        engine = RecordingVLLMEngine()
+        runner = SnapshotForkRunner(engine, encode, max_draft_tokens=32, cache_policy="prefer")
+        draft = await runner.run({
+            **fork_payload(),
+            "options": {
+                **fork_payload()["options"],
+                "actor_profile": "tagged_json",
+                "max_calls": 1,
+            },
+        })
+        self.assertEqual(len(draft.tool_calls), 1)
+        req = engine.requests[0]
+        self.assertEqual(req.stop, ("</tool_call>",))
+        self.assertTrue(req.extra.get("include_stop_str_in_output"))
+        self.assertIs(req.extra.get("skip_special_tokens"), False)
+
 
 def candidate_payload():
     return {

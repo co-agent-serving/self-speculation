@@ -248,7 +248,11 @@ class OpenAICompatibleEngine:
                     body.pop("logprobs", None)
             prompt_token_ids = body.pop("prompt_token_ids", None)
             if prompt_token_ids is not None:
-                body["prompt"] = [int(token) for token in prompt_token_ids]
+                body["prompt"] = (
+                    prompt_token_ids
+                    if isinstance(prompt_token_ids, list)
+                    else [int(token) for token in prompt_token_ids]
+                )
             else:
                 body["prompt"] = request.prompt
                 if self.name == "vllm" and request.parent_request_id is not None:

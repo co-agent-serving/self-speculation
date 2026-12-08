@@ -741,9 +741,25 @@ class SnapshotForkRunner:
             if isinstance(raw_stop, (list, tuple))
             else ()
         )
+        raw_max_calls = options.get("max_calls")
+        max_calls = (
+            _positive_integer(raw_max_calls, field="max_calls", fallback=0)
+            if raw_max_calls is not None
+            else None
+        )
         extra: dict[str, Any] = (
             {"logprobs": True, "top_logprobs": 1} if require_logprobs else {}
         )
+        if (
+            max_calls == 1
+            and not stop_sequences
+            and resolution is not None
+            and resolution.profile.close_text
+            and self.engine.name in ("vllm", "sglang")
+        ):
+            stop_sequences = (resolution.profile.close_text,)
+            extra.setdefault("include_stop_str_in_output", True)
+            extra.setdefault("skip_special_tokens", False)
         if self.prompt_token_id_renderer is not None:
             rendered_ids = self.prompt_token_id_renderer(
                 actor_request,
@@ -753,7 +769,11 @@ class SnapshotForkRunner:
             if asyncio.iscoroutine(rendered_ids):
                 rendered_ids = await rendered_ids
             if rendered_ids is not None:
-                extra["prompt_token_ids"] = tuple(int(t) for t in rendered_ids)
+                extra["prompt_token_ids"] = (
+                    rendered_ids
+                    if isinstance(rendered_ids, list)
+                    else [int(t) for t in rendered_ids]
+                )
         builder = PrefixForkBuilder(
             forced_prefix=continuation.forced_suffix,
             base_prompt=base_prompt,
@@ -785,12 +805,6 @@ class SnapshotForkRunner:
                 fallback=self.max_draft_tokens,
             ),
             self.max_draft_tokens,
-        )
-        raw_max_calls = options.get("max_calls")
-        max_calls = (
-            _positive_integer(raw_max_calls, field="max_calls", fallback=0)
-            if raw_max_calls is not None
-            else None
         )
         iterator = self.engine.stream(fork_request).__aiter__()
         decoded: list[ToolCall] = []
