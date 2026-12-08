@@ -523,6 +523,27 @@ class SnapshotForkRunner:
             raise ValueError("max_cached_bases must be non-negative")
         validate_fork_cache(self.engine, self.cache_policy)
 
+    def register_actor_context(
+        self,
+        request_id: str,
+        provider_payload: Mapping[str, Any],
+    ) -> bool:
+        """Pre-populate the per-request actor context cache from a proxied request."""
+
+        if self.max_cached_bases <= 0:
+            return False
+        normalized = str(request_id or "").strip()
+        if not normalized or not isinstance(provider_payload, Mapping):
+            return False
+        actor_request = _actor_request(
+            normalized, {}, {"provider_payload": provider_payload}
+        )
+        self._request_cache.pop(normalized, None)
+        self._request_cache[normalized] = actor_request
+        while len(self._request_cache) > self.max_cached_bases:
+            del self._request_cache[next(iter(self._request_cache))]
+        return True
+
     def evict_cached_base(self, request_id: str) -> None:
         self._request_cache.pop(request_id, None)
         for key in [k for k in self._base_cache if k[0] == request_id]:
@@ -1017,6 +1038,7 @@ class _ControlState:
     superseded_forks: set[asyncio.Task[DraftRequest]] = field(default_factory=set)
     last_submitted_key: tuple[Any, ...] | None = None
     last_submitted_receipt: DraftReceipt | None = None
+    latest_fork_attempt: int = 0
 
 
 def _bundle_registration_key(bundle: DraftBundle) -> tuple[Any, ...]:
@@ -1054,6 +1076,22 @@ class SelfSpeculationControlPlane:
         self._closed_requests: dict[str, None] = {}
         self._max_closed_requests = max_closed_requests
 
+    def register_actor_context(
+        self,
+        request_id: str,
+        provider_payload: Mapping[str, Any],
+    ) -> bool:
+        """Cache an actor's provider payload so the first fork can omit context."""
+
+        if self.fork_runner is None:
+            return False
+        normalized = str(request_id or "").strip()
+        if not normalized or normalized in self._closed_requests:
+            return False
+        return self.fork_runner.register_actor_context(
+            normalized, provider_payload
+        )
+
     async def submit_candidates(
         self, payload: Mapping[str, Any]
     ) -> DraftReceipt:
@@ -1072,7 +1110,21 @@ class SelfSpeculationControlPlane:
             ):
                 receipt = state.last_submitted_receipt
             else:
-                receipt = await self.feedback.submit(combined)
+                try:
+                    receipt = await self.feedback.submit(combined)
+                except Exception as error:
+                    if not _is_request_not_active_error(error):
+                        raise
+                    draft_tokens = max(
+                        (len(item.token_ids) for item in combined.drafts),
+                        default=0,
+                    )
+                    receipt = DraftReceipt(
+                        request_id=combined.request_id,
+                        registered=False,
+                        draft_token_count=draft_tokens,
+                        details={"d3_skipped": "request_not_active"},
+                    )
                 if receipt.registered:
                     state.last_submitted_key = reg_key
                     state.last_submitted_receipt = receipt
@@ -1082,7 +1134,23 @@ class SelfSpeculationControlPlane:
         if self.fork_runner is None:
             raise RuntimeError("sidecar fork runner is not configured")
         request_id = _payload_request_id(payload)
+        snapshot_payload = payload.get("snapshot")
+        attempt = (
+            _positive_integer(
+                snapshot_payload.get("attempt"),
+                field="snapshot.attempt",
+                fallback=1,
+            )
+            if isinstance(snapshot_payload, Mapping)
+            else 1
+        )
         state = await self._state_for(request_id)
+        if attempt < state.latest_fork_attempt:
+            raise ControlRequestClosedError(
+                f"self-speculation fork attempt {attempt} for {request_id!r} "
+                f"was superseded by attempt {state.latest_fork_attempt}"
+            )
+        state.latest_fork_attempt = attempt
         for previous in tuple(state.active_forks):
             if not previous.done():
                 state.superseded_forks.add(previous)
@@ -1112,6 +1180,11 @@ class SelfSpeculationControlPlane:
             state.superseded_forks.discard(fork_task)
         async with state.lock:
             self._ensure_open(request_id, state)
+            if attempt < state.latest_fork_attempt:
+                raise ControlRequestClosedError(
+                    f"self-speculation fork attempt {attempt} for {request_id!r} "
+                    f"was superseded by attempt {state.latest_fork_attempt}"
+                )
             state.self_draft = draft
             combined = self._combined(
                 draft.request_id, state, wait_for_active=False
@@ -1216,6 +1289,7 @@ def install_self_speculation_routes(
     *,
     prefix: str = "/self-speculation",
     provider: bool = False,
+    prewarmed_context: bool = False,
 ) -> bool:
     """Install the portable agent-facing candidate/fork/clear protocol."""
 
@@ -1295,6 +1369,11 @@ def install_self_speculation_routes(
             },
             "cached_context": bool(
                 runner is not None and runner.max_cached_bases > 0
+            ),
+            "prewarmed_context": bool(
+                prewarmed_context
+                and runner is not None
+                and runner.max_cached_bases > 0
             ),
         }
 

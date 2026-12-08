@@ -1171,6 +1171,72 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([(c.name, c.arguments) for c in draft2.tool_calls], [("read", {"path": "a.txt"})])
         self.assertEqual(draft2.metadata["fork"]["logprobs"]["token_count"], 3)
 
+    async def test_prewarmed_actor_context_enables_empty_first_fork_and_capability(self) -> None:
+        plane, _, engine = self.fixture()
+        self.assertTrue(
+            plane.register_actor_context(
+                "actor-request",
+                {"model": "tiny", "prompt": "PREWARMED"},
+            )
+        )
+        payload = {
+            **fork_payload(),
+            "context": {},
+            "snapshot": {**fork_payload()["snapshot"], "attempt": 1},
+        }
+        receipt = await plane.fork(payload)
+        self.assertTrue(receipt.registered)
+        self.assertEqual(len(engine.requests), 1)
+        self.assertTrue(engine.requests[0].prompt.startswith("PREWARMED"))
+
+        app = FastAPI()
+        install_self_speculation_routes(app, plane, prewarmed_context=True)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://control",
+        ) as client:
+            caps = await client.get("/self-speculation/capabilities")
+        self.assertEqual(caps.status_code, 200)
+        self.assertTrue(caps.json()["prewarmed_context"])
+        self.assertTrue(caps.json()["cached_context"])
+
+    async def test_rejects_out_of_order_stale_fork_attempt(self) -> None:
+        plane, feedback, engine = self.fixture()
+        attempt3 = {
+            **fork_payload(),
+            "snapshot": {**fork_payload()["snapshot"], "attempt": 3},
+        }
+        attempt2 = {
+            **fork_payload(),
+            "snapshot": {**fork_payload()["snapshot"], "attempt": 2},
+        }
+        receipt3 = await plane.fork(attempt3)
+        self.assertTrue(receipt3.registered)
+        self.assertEqual(len(engine.requests), 1)
+        self.assertEqual(len(feedback.bundles), 1)
+
+        with self.assertRaises(ControlRequestClosedError):
+            await plane.fork(attempt2)
+        # Stale out-of-order attempt must not run engine or overwrite D3 feedback.
+        self.assertEqual(len(engine.requests), 1)
+        self.assertEqual(len(feedback.bundles), 1)
+
+    async def test_submit_candidates_handles_inactive_request_without_503(self) -> None:
+        class VLLMRequestNotActiveError(RuntimeError):
+            pass
+
+        class InactiveFeedback(RecordingBundleFeedback):
+            async def submit(self, bundle):
+                raise VLLMRequestNotActiveError("request is not active on worker")
+
+        plane = SelfSpeculationControlPlane(
+            InactiveFeedback(),
+            CandidateBundleBuilder(tokenizer=encode),
+        )
+        receipt = await plane.submit_candidates(candidate_payload())
+        self.assertFalse(receipt.registered)
+        self.assertEqual(receipt.details.get("d3_skipped"), "request_not_active")
+
 
 def candidate_payload():
     return {
