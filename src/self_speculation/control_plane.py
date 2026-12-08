@@ -968,6 +968,22 @@ class _ControlState:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     active_forks: set[asyncio.Task[DraftRequest]] = field(default_factory=set)
     superseded_forks: set[asyncio.Task[DraftRequest]] = field(default_factory=set)
+    last_submitted_key: tuple[Any, ...] | None = None
+    last_submitted_receipt: DraftReceipt | None = None
+
+
+def _bundle_registration_key(bundle: DraftBundle) -> tuple[Any, ...]:
+    return tuple(
+        (
+            draft.boundary.token_ids,
+            draft.boundary.text,
+            draft.token_ids,
+            draft.prompt_token_count,
+            draft.metadata.get("candidate_id"),
+            tuple(draft.metadata.get("sources") or ()),
+        )
+        for draft in bundle.drafts
+    )
 
 
 class SelfSpeculationControlPlane:
@@ -1001,7 +1017,18 @@ class SelfSpeculationControlPlane:
             self._ensure_open(request_id, state)
             state.external = bundle
             combined = self._combined(bundle.request_id, state)
-            receipt = await self.feedback.submit(combined)
+            reg_key = _bundle_registration_key(combined)
+            if (
+                state.last_submitted_key == reg_key
+                and state.last_submitted_receipt is not None
+                and state.last_submitted_receipt.registered
+            ):
+                receipt = state.last_submitted_receipt
+            else:
+                receipt = await self.feedback.submit(combined)
+                if receipt.registered:
+                    state.last_submitted_key = reg_key
+                    state.last_submitted_receipt = receipt
             return _receipt_with_bundle_observation(receipt, combined)
 
     async def fork(self, payload: Mapping[str, Any]) -> DraftReceipt:
@@ -1042,17 +1069,28 @@ class SelfSpeculationControlPlane:
             combined = self._combined(
                 draft.request_id, state, wait_for_active=False
             )
-            try:
-                receipt = await self.feedback.submit(combined)
-            except Exception as error:
-                if not _is_request_not_active_error(error):
-                    raise
-                receipt = DraftReceipt(
-                    request_id=draft.request_id,
-                    registered=False,
-                    draft_token_count=len(draft.token_ids),
-                    details={"d3_skipped": "request_not_active"},
-                )
+            reg_key = _bundle_registration_key(combined)
+            if (
+                state.last_submitted_key == reg_key
+                and state.last_submitted_receipt is not None
+                and state.last_submitted_receipt.registered
+            ):
+                receipt = state.last_submitted_receipt
+            else:
+                try:
+                    receipt = await self.feedback.submit(combined)
+                except Exception as error:
+                    if not _is_request_not_active_error(error):
+                        raise
+                    receipt = DraftReceipt(
+                        request_id=draft.request_id,
+                        registered=False,
+                        draft_token_count=len(draft.token_ids),
+                        details={"d3_skipped": "request_not_active"},
+                    )
+                if receipt.registered:
+                    state.last_submitted_key = reg_key
+                    state.last_submitted_receipt = receipt
             return _receipt_with_bundle_observation(receipt, combined)
 
     async def clear(

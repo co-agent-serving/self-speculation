@@ -1083,6 +1083,23 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(draft.metadata["fork"]["logprobs"]["token_count"], 4)
         self.assertGreater(draft.metadata["fork"]["logprobs"]["mean"], -0.05)
 
+    async def test_skips_redundant_feedback_submit_when_repeated_fork_is_unchanged(self) -> None:
+        plane, feedback, _ = self.fixture()
+        first = await plane.fork(fork_payload())
+        second_payload = fork_payload()
+        second_payload["snapshot"]["attempt"] = 3
+        second = await plane.fork(second_payload)
+
+        # Identical combined draft bundle avoids a redundant feedback RPC / GPU sync.
+        self.assertEqual(len(feedback.bundles), 1)
+        self.assertTrue(first.registered)
+        self.assertTrue(second.registered)
+        self.assertEqual(second.details["bundle"]["candidates"][-1]["fork"]["probe"]["attempt"], 3)
+
+        # Adding an external candidate changes the combined bundle and must submit again.
+        await plane.submit_candidates(candidate_payload())
+        self.assertEqual(len(feedback.bundles), 2)
+
 
 def candidate_payload():
     return {
