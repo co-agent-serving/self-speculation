@@ -816,6 +816,7 @@ class SnapshotForkRunner:
         trailing_after_call = ""
         trailing_tokens = 0
         stopped_early = False
+        stream_finished = False
         cache_read_tokens = 0
         reported_prompt_tokens: int | None = None
         try:
@@ -826,6 +827,8 @@ class SnapshotForkRunner:
                 chunk_tokens = max(len(chunk.token_ids), len(chunk.logprobs))
                 decoded_tokens += chunk_tokens
                 logprob_tokens.extend(chunk.logprobs)
+                if chunk.finish_reason is not None:
+                    stream_finished = True
                 cache_read_tokens = max(
                     cache_read_tokens,
                     int(chunk.usage.get("cache_read_tokens", 0)),
@@ -841,8 +844,10 @@ class SnapshotForkRunner:
                 elif decoded:
                     trailing_after_call += chunk.text
                     trailing_tokens += max(1, chunk_tokens)
-                if decoded and (
-                    self.cache_policy != "required" or cache_read_tokens > 0
+                if (
+                    decoded
+                    and not stream_finished
+                    and (self.cache_policy != "required" or cache_read_tokens > 0)
                 ):
                     reached_max_calls = (
                         max_calls is not None

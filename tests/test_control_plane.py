@@ -1381,6 +1381,40 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         paths = [d.tool_calls[0].arguments["path"] for d in latest_bundle.drafts]
         self.assertEqual(paths, ["fourth.txt", "third.txt", "second.txt"])
 
+    async def test_drains_trailing_usage_frame_when_finish_reason_already_stopped(self) -> None:
+        stream_exhausted = False
+
+        class TrailingUsageVLLMEngine(ForkEngine):
+            name = "vllm"
+
+            async def stream(self, request):
+                nonlocal stream_exhausted
+                self.requests.append(request)
+                yield StreamChunk(
+                    text='read","arguments":{"path":"done.txt"}}\n</tool_call>',
+                    token_ids=(1, 2, 3),
+                    logprobs=(TokenLogprob(token="read", logprob=-0.01),),
+                    finish_reason="stop",
+                )
+                yield StreamChunk(
+                    usage={"prompt_tokens": 160, "cache_read_tokens": 128},
+                )
+                stream_exhausted = True
+
+        engine = TrailingUsageVLLMEngine()
+        runner = SnapshotForkRunner(engine, encode, max_draft_tokens=32, cache_policy="required")
+        draft = await runner.run({
+            **fork_payload(),
+            "options": {
+                **fork_payload()["options"],
+                "actor_profile": "tagged_json",
+                "max_calls": 1,
+            },
+        })
+        self.assertTrue(stream_exhausted)
+        self.assertEqual(draft.metadata["fork"]["cache"]["reused_tokens"], 128)
+        self.assertEqual(draft.tool_calls[0].arguments["path"], "done.txt")
+
 
 def candidate_payload():
     return {
