@@ -1333,6 +1333,54 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(req.extra.get("include_stop_str_in_output"))
         self.assertIs(req.extra.get("skip_special_tokens"), False)
 
+    async def test_retains_prior_distinct_self_drafts_for_d3_fallback_newest_first(self) -> None:
+        responses = [
+            'read","arguments":{"path":"first.txt"}}\n</tool_call>',
+            'read","arguments":{"path":"second.txt"}}\n</tool_call>',
+            'read","arguments":{"path":"third.txt"}}\n</tool_call>',
+            'read","arguments":{"path":"fourth.txt"}}\n</tool_call>',
+        ]
+
+        class SequenceForkEngine(ForkEngine):
+            async def stream(self, request):
+                self.requests.append(request)
+                text = responses[len(self.requests) - 1]
+                yield StreamChunk(
+                    text=text,
+                    token_ids=(1, 2, 3),
+                    logprobs=(
+                        TokenLogprob(token="read", logprob=-0.02),
+                        TokenLogprob(token="path", logprob=-0.02),
+                    ),
+                    usage={"prompt_tokens": 35, "cache_read_tokens": 16},
+                )
+
+        feedback = RecordingBundleFeedback()
+        engine = SequenceForkEngine()
+        plane = SelfSpeculationControlPlane(
+            feedback,
+            CandidateBundleBuilder(encode, max_draft_tokens=20),
+            fork_runner=SnapshotForkRunner(
+                engine, encode, max_draft_tokens=20, cache_policy="prefer"
+            ),
+            max_self_drafts=3,
+        )
+        for attempt in range(1, 5):
+            payload = fork_payload()
+            payload["snapshot"]["attempt"] = attempt
+            receipt = await plane.fork(payload)
+            # Receipt observation keeps only the current attempt's candidate for client compatibility.
+            self.assertEqual(len(receipt.details["bundle"]["candidates"]), 1)
+            self.assertEqual(
+                receipt.details["bundle"]["candidates"][0]["fork"]["probe"]["attempt"],
+                attempt,
+            )
+
+        # Latest D3 bundle submitted to engine holds up to max_self_drafts=3 newest-first!
+        latest_bundle = feedback.bundles[-1]
+        paths = [d.tool_calls[0].arguments["path"] for d in latest_bundle.drafts]
+        self.assertEqual(paths, ["fourth.txt", "third.txt", "second.txt"])
+
 
 def candidate_payload():
     return {

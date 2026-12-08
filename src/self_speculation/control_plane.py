@@ -1084,6 +1084,7 @@ def _chat_template(payload: Mapping[str, Any]) -> str | None:
 class _ControlState:
     external: DraftBundle | None = None
     self_draft: DraftRequest | None = None
+    prior_self_drafts: list[DraftRequest] = field(default_factory=list)
     closed: bool = False
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     active_forks: set[asyncio.Task[DraftRequest]] = field(default_factory=set)
@@ -1118,9 +1119,12 @@ class SelfSpeculationControlPlane:
         *,
         fork_runner: SnapshotForkRunner | None = None,
         max_closed_requests: int = 4096,
+        max_self_drafts: int = 4,
     ) -> None:
         if max_closed_requests <= 0:
             raise ValueError("max_closed_requests must be positive")
+        if max_self_drafts <= 0:
+            raise ValueError("max_self_drafts must be positive")
         self.feedback = feedback
         self.candidate_builder = candidate_builder
         self.fork_runner = fork_runner
@@ -1128,6 +1132,7 @@ class SelfSpeculationControlPlane:
         self._states_lock = asyncio.Lock()
         self._closed_requests: dict[str, None] = {}
         self._max_closed_requests = max_closed_requests
+        self._max_self_drafts = max_self_drafts
 
     def register_actor_context(
         self,
@@ -1154,7 +1159,16 @@ class SelfSpeculationControlPlane:
         async with state.lock:
             self._ensure_open(request_id, state)
             state.external = bundle
-            combined = self._combined(bundle.request_id, state)
+            combined = self._combined(
+                bundle.request_id, state, include_prior_self=True
+            )
+            observed = (
+                self._combined(
+                    bundle.request_id, state, include_prior_self=False
+                )
+                if state.prior_self_drafts
+                else combined
+            )
             reg_key = _bundle_registration_key(combined)
             if (
                 state.last_submitted_key == reg_key
@@ -1181,7 +1195,7 @@ class SelfSpeculationControlPlane:
                 if receipt.registered:
                     state.last_submitted_key = reg_key
                     state.last_submitted_receipt = receipt
-            return _receipt_with_bundle_observation(receipt, combined)
+            return _receipt_with_bundle_observation(receipt, observed)
 
     async def fork(self, payload: Mapping[str, Any]) -> DraftReceipt:
         if self.fork_runner is None:
@@ -1238,9 +1252,35 @@ class SelfSpeculationControlPlane:
                     f"self-speculation fork attempt {attempt} for {request_id!r} "
                     f"was superseded by attempt {state.latest_fork_attempt}"
                 )
+            if self._max_self_drafts > 1:
+                new_identity = _draft_identity(draft)
+                prior = [
+                    item
+                    for item in state.prior_self_drafts
+                    if _draft_identity(item) != new_identity
+                ]
+                if (
+                    state.self_draft is not None
+                    and _draft_identity(state.self_draft) != new_identity
+                ):
+                    prior.insert(0, state.self_draft)
+                state.prior_self_drafts = prior[: self._max_self_drafts - 1]
             state.self_draft = draft
             combined = self._combined(
-                draft.request_id, state, wait_for_active=False
+                draft.request_id,
+                state,
+                wait_for_active=False,
+                include_prior_self=True,
+            )
+            observed = (
+                self._combined(
+                    draft.request_id,
+                    state,
+                    wait_for_active=False,
+                    include_prior_self=False,
+                )
+                if state.prior_self_drafts
+                else combined
             )
             reg_key = _bundle_registration_key(combined)
             options = payload.get("options")
@@ -1278,7 +1318,7 @@ class SelfSpeculationControlPlane:
                 if receipt.registered:
                     state.last_submitted_key = reg_key
                     state.last_submitted_receipt = receipt
-            return _receipt_with_bundle_observation(receipt, combined)
+            return _receipt_with_bundle_observation(receipt, observed)
 
     def _schedule_background_feedback(
         self,
@@ -1372,10 +1412,13 @@ class SelfSpeculationControlPlane:
         state: _ControlState,
         *,
         wait_for_active: bool = True,
+        include_prior_self: bool = False,
     ) -> DraftBundle:
         drafts = list(state.external.drafts if state.external is not None else ())
         if state.self_draft is not None:
             drafts.append(state.self_draft)
+        if include_prior_self and state.prior_self_drafts:
+            drafts.extend(state.prior_self_drafts)
         distinct: list[DraftRequest] = []
         positions: dict[tuple[object, ...], int] = {}
         for draft in drafts:
