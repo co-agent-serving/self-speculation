@@ -448,23 +448,25 @@ class V2GPUOverlayEngine:
             st_np[4] = -1
             st_np[5] = plen
             self._pend_tok_np[slot, :plen] = pend.token_ids[:plen]
-            self.slot_pending_tokens[slot, :plen].copy_(
-                self._pend_tok_cpu[slot, :plen], non_blocking=True
-            )
         else:
             self._initial_pending_meta.pop(slot, None)
 
         # Single contiguous H2D copy for all 8 candidate metadata arrays and all 15 slot words.
-        self._cand_meta_gpu[slot].copy_(self._cand_meta_cpu[slot], non_blocking=True)
-        self._slot_state_gpu[slot].copy_(self._slot_state_cpu[slot], non_blocking=True)
-        if b_cursor > 0:
-            self.bound_pool[slot, :b_cursor].copy_(
-                self._bound_cpu[slot, :b_cursor], non_blocking=True
-            )
-        if d_cursor > 0:
-            self.draft_pool[slot, :d_cursor].copy_(
-                self._draft_cpu[slot, :d_cursor], non_blocking=True
-            )
+        with torch.inference_mode():
+            if state.pending is not None:
+                self.slot_pending_tokens[slot, :plen].copy_(
+                    self._pend_tok_cpu[slot, :plen], non_blocking=True
+                )
+            self._cand_meta_gpu[slot].copy_(self._cand_meta_cpu[slot], non_blocking=True)
+            self._slot_state_gpu[slot].copy_(self._slot_state_cpu[slot], non_blocking=True)
+            if b_cursor > 0:
+                self.bound_pool[slot, :b_cursor].copy_(
+                    self._bound_cpu[slot, :b_cursor], non_blocking=True
+                )
+            if d_cursor > 0:
+                self.draft_pool[slot, :d_cursor].copy_(
+                    self._draft_cpu[slot, :d_cursor], non_blocking=True
+                )
 
         self._slot_num_cands_cpu[slot] = num_cands
         self._slot_dirty.discard(slot)
@@ -532,7 +534,8 @@ class V2GPUOverlayEngine:
 
         # Reset delta accumulators (step_count + counters) on GPU so repeated status() calls never double-count.
         if not release:
-            self._slot_state_gpu[slot, 6:].zero_()
+            with torch.inference_mode():
+                self._slot_state_gpu[slot, 6:].zero_()
 
         store.apply_external_sync(
             request_id,
