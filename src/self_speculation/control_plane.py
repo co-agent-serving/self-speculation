@@ -509,10 +509,14 @@ class SnapshotForkRunner:
     prompt_renderers: Mapping[str, PromptRenderer] = field(default_factory=dict)
     prompt_token_id_renderer: Any = None
     max_cached_bases: int = 256
+    prewarm_wait_s: float = 0.0
     _base_cache: dict[tuple[str, str], tuple[InferenceRequest, Any, str]] = field(
         default_factory=dict, init=False, repr=False
     )
     _request_cache: dict[str, InferenceRequest] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _prewarm_events: dict[str, asyncio.Event] = field(
         default_factory=dict, init=False, repr=False
     )
 
@@ -521,6 +525,8 @@ class SnapshotForkRunner:
             raise ValueError("max_draft_tokens must be positive")
         if self.max_cached_bases < 0:
             raise ValueError("max_cached_bases must be non-negative")
+        if self.prewarm_wait_s < 0:
+            raise ValueError("prewarm_wait_s must be non-negative")
         validate_fork_cache(self.engine, self.cache_policy)
 
     def register_actor_context(
@@ -542,12 +548,37 @@ class SnapshotForkRunner:
         self._request_cache[normalized] = actor_request
         while len(self._request_cache) > self.max_cached_bases:
             del self._request_cache[next(iter(self._request_cache))]
+        waiter = self._prewarm_events.pop(normalized, None)
+        if waiter is not None:
+            waiter.set()
         return True
 
     def evict_cached_base(self, request_id: str) -> None:
         self._request_cache.pop(request_id, None)
         for key in [k for k in self._base_cache if k[0] == request_id]:
             self._base_cache.pop(key, None)
+        waiter = self._prewarm_events.pop(request_id, None)
+        if waiter is not None:
+            waiter.set()
+
+    async def _wait_for_prewarmed_context(
+        self, request_id: str, timeout_s: float
+    ) -> InferenceRequest | None:
+        cached = self._request_cache.get(request_id)
+        if cached is not None or timeout_s <= 0 or self.max_cached_bases <= 0:
+            return cached
+        event = self._prewarm_events.get(request_id)
+        if event is None:
+            event = asyncio.Event()
+            self._prewarm_events[request_id] = event
+        try:
+            await asyncio.wait_for(event.wait(), timeout=timeout_s)
+        except asyncio.TimeoutError:
+            pass
+        finally:
+            if self._prewarm_events.get(request_id) is event and not event.is_set():
+                self._prewarm_events.pop(request_id, None)
+        return self._request_cache.get(request_id)
 
     def _resolve_actor_request(
         self,
@@ -614,6 +645,13 @@ class SnapshotForkRunner:
         if not isinstance(options, Mapping):
             raise ValueError("options must be an object")
 
+        if not context and request_id not in self._request_cache:
+            wait_s = self.prewarm_wait_s
+            raw_wait_ms = options.get("prewarm_wait_ms")
+            if isinstance(raw_wait_ms, (int, float)) and not isinstance(raw_wait_ms, bool) and raw_wait_ms > 0:
+                wait_s = max(wait_s, min(2.0, float(raw_wait_ms) / 1000.0))
+            if wait_s > 0:
+                await self._wait_for_prewarmed_context(request_id, wait_s)
         actor_request = self._resolve_actor_request(request_id, payload, context)
         snapshot = StreamSnapshot(
             generated_text=str(snapshot_payload.get("generated_text") or ""),

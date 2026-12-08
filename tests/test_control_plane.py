@@ -1277,6 +1277,42 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cleared, ["actor-request"])
         self.assertEqual(submitted, [])
 
+    async def test_prewarm_waiter_unblocks_zero_chunk_fork_when_actor_context_arrives(self) -> None:
+        feedback = RecordingBundleFeedback()
+        engine = ForkEngine()
+        runner = SnapshotForkRunner(engine, encode, max_draft_tokens=32, prewarm_wait_s=0.5)
+        plane = SelfSpeculationControlPlane(
+            feedback,
+            CandidateBundleBuilder(tokenizer=encode),
+            fork_runner=runner,
+        )
+        payload = {
+            **fork_payload(),
+            "context": {},
+            "snapshot": {
+                "generated_text": "",
+                "content": "",
+                "reasoning": "",
+                "chunk_count": 0,
+                "output_chunk_count": 0,
+                "attempt": 1,
+            },
+            "options": {**fork_payload()["options"], "prewarm_wait_ms": 400},
+        }
+        fork_task = asyncio.create_task(plane.fork(payload))
+        await asyncio.sleep(0.02)
+        self.assertFalse(fork_task.done())
+        self.assertTrue(
+            plane.register_actor_context(
+                "actor-request",
+                {"model": "tiny", "prompt": "PREWARMED_ZERO_CHUNK"},
+            )
+        )
+        receipt = await asyncio.wait_for(fork_task, timeout=0.5)
+        self.assertTrue(receipt.registered)
+        self.assertEqual(len(engine.requests), 1)
+        self.assertTrue(engine.requests[0].prompt.startswith("PREWARMED_ZERO_CHUNK"))
+
 
 def candidate_payload():
     return {
