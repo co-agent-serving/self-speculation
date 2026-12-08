@@ -170,7 +170,7 @@ def _prepare_draft_tokens(
         return original_result
     draft_token_num = int(worker.draft_token_num)
 
-    matched: list[tuple[int, tuple[int, ...]]] = []
+    batch_items: list[tuple[int, str, Sequence[int], int, int]] = []
     for index, request in enumerate(requests):
         raw_id = getattr(request, "rid", None)
         if not raw_id:
@@ -182,19 +182,19 @@ def _prepare_draft_tokens(
         prev = _previous_tokens(worker, batch, index)
         output_ids = request.output_ids
         if prev:
-            generated = [int(token) for token in output_ids]
-            generated.extend(prev)
+            generated: Sequence[int] = [*output_ids, *prev]
         else:
             generated = output_ids
-        proposal = store.offer(
-            request_id,
-            generated,
-            sequence_length=prompt_len + len(generated),
-            max_tokens=draft_token_num,
-            prompt_offset=prompt_len,
+        batch_items.append(
+            (index, request_id, generated, prompt_len + len(generated), prompt_len)
         )
-        if proposal is not None:
-            matched.append((index, proposal.token_ids))
+
+    matched = [
+        (index, proposal.token_ids)
+        for index, proposal in store.offer_batch(
+            batch_items, max_tokens=draft_token_num
+        )
+    ]
 
     if not matched:
         return original_result

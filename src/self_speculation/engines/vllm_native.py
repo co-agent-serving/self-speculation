@@ -142,6 +142,15 @@ class VLLMNativeEngine:
         return params, self.output_mode
 
     async def _prompt(self, request: InferenceRequest) -> Any:
+        prompt_token_ids = request.extra.get("prompt_token_ids")
+        if prompt_token_ids is not None:
+            return {
+                "prompt_token_ids": (
+                    prompt_token_ids
+                    if isinstance(prompt_token_ids, list)
+                    else [int(token) for token in prompt_token_ids]
+                )
+            }
         if request.prompt is not None:
             return request.prompt
         if self.prompt_renderer is None:

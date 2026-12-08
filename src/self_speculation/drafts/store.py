@@ -590,7 +590,10 @@ class BoundaryDraftStore:
 
     def offer_batch(
         self,
-        items: Sequence[tuple[int, str, Sequence[int], int]],
+        items: Sequence[
+            tuple[int, str, Sequence[int], int]
+            | tuple[int, str, Sequence[int], int, int]
+        ],
         *,
         max_tokens: int | None = None,
         prompt_offset: int = 0,
@@ -602,13 +605,18 @@ class BoundaryDraftStore:
             raise ValueError("max_tokens must be positive")
         matched: list[tuple[int, DraftProposal]] = []
         with self._lock:
-            for row_index, request_id, sequence_token_ids, sequence_length in items:
+            for item in items:
+                if len(item) == 5:
+                    row_index, request_id, sequence_token_ids, sequence_length, row_offset = item
+                else:
+                    row_index, request_id, sequence_token_ids, sequence_length = item
+                    row_offset = prompt_offset
                 proposal = self._offer_locked(
                     request_id,
                     sequence_token_ids,
                     sequence_length,
                     max_tokens,
-                    prompt_offset,
+                    row_offset,
                 )
                 if proposal is not None:
                     matched.append((row_index, proposal))

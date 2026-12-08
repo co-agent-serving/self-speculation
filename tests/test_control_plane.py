@@ -1523,13 +1523,67 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
             [*prompt_ids, *cot_ids, *encode("</think>\n"), *expected_tool_prefix],
         )
 
-        # Once Actor emits <tool_call>, fork must abort cleanly instead of duplicating boundary.
+        # Once Actor emits <tool_call>, fork must abort cleanly as closed/superseded (HTTP 409).
         self.assertTrue(
             plane.append_actor_generated_token_ids("actor-exact", encode("<tool_call>"))
         )
         payload4 = {**payload2, "snapshot": {**payload2["snapshot"], "attempt": 4}}
-        with self.assertRaisesRegex(ValueError, "superseded by actor tool call"):
+        with self.assertRaisesRegex(ControlRequestClosedError, "superseded by actor tool call"):
             await plane.fork(payload4)
+
+    async def test_token_decoder_skips_full_prompt_renderer_when_exact_ids_cached(self) -> None:
+        decode = lambda ids: "".join(chr(i) for i in ids)
+        feedback = RecordingBundleFeedback()
+        engine = ForkEngine()
+        render_calls = 0
+
+        def fail_if_rendered(_req: InferenceRequest) -> str:
+            nonlocal render_calls
+            render_calls += 1
+            return "SHOULD_NOT_BE_RENDERED"
+
+        runner = SnapshotForkRunner(
+            engine,
+            encode,
+            prompt_renderer=fail_if_rendered,
+            token_decoder=decode,
+            max_draft_tokens=32,
+            cache_policy="off",
+        )
+        plane = SelfSpeculationControlPlane(
+            feedback,
+            CandidateBundleBuilder(encode, max_draft_tokens=32),
+            fork_runner=runner,
+        )
+        plane.register_actor_context(
+            "actor-tail",
+            {"model": "tiny", "messages": [{"role": "user", "content": "big conversation"}]},
+            wait_for_prefill=True,
+        )
+        prompt_ids = list(encode("user\n<think>\n"))
+        plane.register_actor_token_ids("actor-tail", prompt_ids)
+        payload = {
+            "request_id": "actor-tail",
+            "context": {},
+            "snapshot": {
+                "generated_text": "",
+                "content": "",
+                "reasoning": "",
+                "chunk_count": 0,
+                "output_chunk_count": 0,
+                "attempt": 1,
+            },
+            "options": {
+                **fork_payload()["options"],
+                "actor_profile": "tagged_json",
+            },
+        }
+        receipt = await plane.fork(payload)
+        self.assertTrue(receipt.registered)
+        self.assertEqual(render_calls, 0)
+        req = engine.requests[0]
+        expected_suffix = list(encode("\n</think>\n\n<tool_call>\n{\"name\":\""))
+        self.assertEqual(req.extra["prompt_token_ids"], [*prompt_ids, *expected_suffix])
 
 
 def candidate_payload():

@@ -28,6 +28,7 @@ from .drafts import (
     default_tool_call_formatter_registry,
     format_tool_call_draft,
 )
+from .drafts.formatters import tool_call_syntax
 from .engines import (
     ForkCachePolicy,
     InferenceEngine,
@@ -509,6 +510,7 @@ class SnapshotForkRunner:
     )
     prompt_renderers: Mapping[str, PromptRenderer] = field(default_factory=dict)
     prompt_token_id_renderer: Any = None
+    token_decoder: Any = None
     max_cached_bases: int = 256
     prewarm_wait_s: float = 0.0
     _base_cache: dict[tuple[str, str], tuple[InferenceRequest, Any, str]] = field(
@@ -838,16 +840,31 @@ class SnapshotForkRunner:
                 f"tool-call profile {resolution.profile.profile_id!r} requires "
                 f"prompt renderer {resolution.profile.prompt_renderer!r}"
             )
-        renderer_key = (
-            resolution.profile.prompt_renderer
-            if resolution is not None and profile_prompt_renderer is not None
-            else "__default__"
+        actor_prompt_ids = (
+            self._actor_prompt_token_ids.get(request_id)
+            if actor_request.prompt is None
+            else None
         )
-        base_prompt = await self._render_base_cached(
-            actor_request,
-            renderer=profile_prompt_renderer or self.prompt_renderer,
-            renderer_key=renderer_key,
-        )
+        if (
+            actor_prompt_ids is not None
+            and self._actor_prompt_text.get(request_id) is None
+            and self.token_decoder is not None
+        ):
+            decoded_tail = self.token_decoder(actor_prompt_ids[-24:])
+            if inspect.isawaitable(decoded_tail):
+                decoded_tail = await decoded_tail
+            base_prompt = str(decoded_tail or "")
+        else:
+            renderer_key = (
+                resolution.profile.prompt_renderer
+                if resolution is not None and profile_prompt_renderer is not None
+                else "__default__"
+            )
+            base_prompt = await self._render_base_cached(
+                actor_request,
+                renderer=profile_prompt_renderer or self.prompt_renderer,
+                renderer_key=renderer_key,
+            )
         continuation = self.continuation_planner.plan(
             base_prompt,
             snapshot,
@@ -870,22 +887,21 @@ class SnapshotForkRunner:
         extra: dict[str, Any] = (
             {"logprobs": True, "top_logprobs": 1} if require_logprobs else {}
         )
+        close_text = (
+            resolution.profile.close_text
+            if resolution is not None
+            else tool_call_syntax(continuation.tool_format).close
+        )
         if (
             max_calls == 1
             and not stop_sequences
-            and resolution is not None
-            and resolution.profile.close_text
+            and close_text
             and self.engine.capabilities.stop_str_in_output
         ):
-            stop_sequences = (resolution.profile.close_text,)
+            stop_sequences = (close_text,)
             extra.setdefault("include_stop_str_in_output", True)
             extra.setdefault("skip_special_tokens", False)
         used_exact_token_ids = False
-        actor_prompt_ids = (
-            self._actor_prompt_token_ids.get(request_id)
-            if actor_request.prompt is None
-            else None
-        )
         if actor_prompt_ids is not None:
             gen_ids = list(self._actor_generated_token_ids.get(request_id) or ())
             close_ids: tuple[int, ...] = ()
@@ -905,7 +921,7 @@ class SnapshotForkRunner:
             search_start = close_pos + len(close_ids) if close_pos >= 0 else 0
             if boundary_ids and (not close_ids or close_pos >= 0):
                 if _find_subsequence(gen_ids[search_start:], boundary_ids) >= 0:
-                    raise ValueError(
+                    raise ControlRequestClosedError(
                         "self-speculation fork superseded by actor tool call"
                     )
             suffix_text = (
@@ -1009,9 +1025,9 @@ class SnapshotForkRunner:
                         max_calls is not None
                         and len(decoded) >= max_calls
                         and (
-                            continuation.boundary != "<tool_call>"
-                            or "</tool_call>" in chunk.text
-                            or "</tool_call>" in trailing_after_call
+                            not close_text
+                            or close_text in chunk.text
+                            or close_text in trailing_after_call
                             or trailing_tokens >= 3
                         )
                     )

@@ -326,6 +326,41 @@ class SGLangIntegrationTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(hit_tokens[:2].tolist(), [20, 21])
 
+    def test_prepare_draft_tokens_batches_multiple_requests_with_distinct_prompt_lengths(self) -> None:
+        import numpy as np
+
+        worker = FakeWorker()
+        integration._worker_init(initialize_worker, worker)
+        for rid, plen, draft in (("r1", 100, [30, 31]), ("r2", 500, [40, 41])):
+            integration._register_control(
+                worker,
+                {
+                    "op": "replace",
+                    "request_id": rid,
+                    "drafts": [
+                        {
+                            "token_ids": draft,
+                            "boundary_token_ids": [9],
+                            "prompt_token_count": plen,
+                        }
+                    ],
+                },
+            )
+        orig_tokens = np.zeros(8, dtype=np.int32)
+        orig_mask = np.zeros(32, dtype=np.bool_)
+        batch = SimpleNamespace(
+            reqs=[
+                SimpleNamespace(rid="r1", origin_input_ids=[0] * 100, output_ids=[1, 9]),
+                SimpleNamespace(rid="r2", origin_input_ids=[0] * 500, output_ids=[2, 9]),
+            ]
+        )
+        out_tokens, _ = integration._prepare_draft_tokens(
+            lambda _w, _b: (orig_tokens, orig_mask), worker, batch
+        )
+        rows = out_tokens.reshape(2, 4)
+        self.assertEqual(rows[0, :2].tolist(), [30, 31])
+        self.assertEqual(rows[1, :2].tolist(), [40, 41])
+
 
 if __name__ == "__main__":
     unittest.main()

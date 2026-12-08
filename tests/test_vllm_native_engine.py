@@ -157,6 +157,21 @@ class VLLMNativeEngineTest(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertEqual(native.aborted, [])
 
+    async def test_prefers_exact_prompt_token_ids_from_extra(self) -> None:
+        native = FakeVLLM([output("ok", [1], finished=True)])
+        engine = VLLMNativeEngine(
+            native,
+            sampling_params_factory=lambda request: object(),
+            output_mode="delta",
+        )
+        request = InferenceRequest(
+            prompt="ignored text",
+            request_id="native-exact-ids",
+            extra={"prompt_token_ids": [101, 102, 103]},
+        )
+        _ = [chunk async for chunk in engine.stream(request)]
+        self.assertEqual(native.calls[0]["prompt"], {"prompt_token_ids": [101, 102, 103]})
+
 
 if __name__ == "__main__":
     unittest.main()
