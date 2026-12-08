@@ -814,7 +814,7 @@ class SnapshotForkRunner:
             str(forced_prefix_value) if forced_prefix_value is not None else None
         )
         max_tokens = _positive_integer(
-            options.get("max_tokens"), field="max_tokens", fallback=256
+            options.get("max_tokens"), field="max_tokens", fallback=384
         )
         temperature = float(options.get("temperature", 0.0))
         if temperature < 0:

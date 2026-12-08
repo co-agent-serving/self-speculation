@@ -180,7 +180,7 @@ class BoundaryDraftStore:
         self,
         *,
         max_draft_tokens: int = 28,
-        inject_window: int = 200,
+        inject_window: int = 512,
         resync_anchor_tokens: int = 4,
         boundary_tokenizer: BoundaryTokenizer | None = None,
     ) -> None:

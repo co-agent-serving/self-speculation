@@ -48,7 +48,7 @@ class VLLMRequestNotActiveError(VLLMIntegrationError):
 
 def _inject_window_from_env() -> int:
     try:
-        return int(os.environ.get("SELF_SPECULATION_INJECT_WINDOW", "200"))
+        return int(os.environ.get("SELF_SPECULATION_INJECT_WINDOW", "512"))
     except ValueError as error:
         raise ValueError(
             "SELF_SPECULATION_INJECT_WINDOW must be an integer"
