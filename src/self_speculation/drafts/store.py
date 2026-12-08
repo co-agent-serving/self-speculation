@@ -211,6 +211,98 @@ class BoundaryDraftStore:
     def has_request(self, request_id: str) -> bool:
         return request_id in self._requests
 
+    def get_request_state(self, request_id: str) -> _RequestDraft | None:
+        with self._lock:
+            return self._requests.get(request_id)
+
+    def apply_external_sync(
+        self,
+        request_id: str,
+        *,
+        fired: Sequence[int],
+        scan_lengths: Sequence[int],
+        last_boundaries: Sequence[int],
+        last_offer_sequence_length: int | None,
+        pending: tuple[tuple[int, ...], int, int] | None,
+        steps: Sequence[Sequence[int]],
+        counters: Sequence[int],
+        initial_pending_meta: tuple[int, str | None, tuple[str, ...], tuple[str, ...]]
+        | None = None,
+    ) -> None:
+        """Fold deferred device-side overlay updates back into this store."""
+        with self._lock:
+            state = self._requests.get(request_id)
+            if state is None:
+                return
+
+            def _meta_for(
+                cand_idx: int,
+            ) -> tuple[int, str | None, tuple[str, ...], tuple[str, ...]]:
+                if cand_idx < 0 and initial_pending_meta is not None:
+                    return initial_pending_meta
+                cand = (
+                    state.candidates[cand_idx]
+                    if 0 <= cand_idx < len(state.candidates)
+                    else None
+                )
+                return (
+                    cand_idx,
+                    cand.candidate_id if cand is not None else None,
+                    cand.candidate_ids if cand is not None else (),
+                    cand.sources if cand is not None else (),
+                )
+
+            for idx, cand in enumerate(state.candidates):
+                if idx < len(fired) and fired[idx]:
+                    cand.fired = True
+                if idx < len(scan_lengths) and scan_lengths[idx] > 0:
+                    key = (cand.prompt_token_count, cand.boundary_token_ids)
+                    prev = state.boundary_scans.get(key)
+                    slen = int(scan_lengths[idx])
+                    lbound = int(last_boundaries[idx]) if idx < len(last_boundaries) else -1
+                    if prev is None or slen >= prev.scanned_length:
+                        state.boundary_scans[key] = _BoundaryScanState(
+                            scanned_length=slen,
+                            last_boundary_abs=lbound,
+                        )
+            if last_offer_sequence_length is not None:
+                state.last_offer_sequence_length = int(last_offer_sequence_length)
+            if pending is None:
+                state.pending = None
+            else:
+                p_tokens, p_seq_len, p_cand_idx = pending
+                c_idx, c_id, c_ids, c_sources = _meta_for(int(p_cand_idx))
+                state.pending = _PendingProposal(
+                    token_ids=tuple(int(t) for t in p_tokens),
+                    sequence_length=int(p_seq_len),
+                    candidate_index=c_idx,
+                    candidate_id=c_id,
+                    candidate_ids=c_ids,
+                    sources=c_sources,
+                )
+            for row in steps:
+                drafted_toks, accepted_toks, cand_idx = int(row[0]), int(row[1]), int(row[2])
+                c_idx, c_id, c_ids, c_sources = _meta_for(cand_idx)
+                state.verification_steps.append(
+                    DraftVerificationStep(
+                        drafted_tokens=drafted_toks,
+                        accepted_tokens=accepted_toks,
+                        candidate_index=c_idx,
+                        candidate_id=c_id,
+                        candidate_ids=c_ids,
+                        sources=c_sources,
+                    )
+                )
+            if len(counters) >= 8:
+                self._injections += int(counters[0])
+                self._proposed_tokens += int(counters[1])
+                self._divergent_drafts += int(counters[2])
+                self._stale_drafts += int(counters[3])
+                self._fallback_injections += int(counters[4])
+                self._resolved_proposals += int(counters[5])
+                self._accepted_draft_tokens += int(counters[6])
+                self._rejected_draft_tokens += int(counters[7])
+
     @staticmethod
     def _request(
         candidates: tuple[_CandidateDraft, ...],

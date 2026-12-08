@@ -939,6 +939,81 @@ def _apply_2d_overlay(
 class VLLMBoundaryOverlay(_VLLMDraftState):
     """Overlay D3 boundary drafts onto a native vLLM drafter (GPU & NPU MTP)."""
 
+    def __init__(self, num_speculative_tokens: int) -> None:
+        super().__init__(num_speculative_tokens)
+        self._gpu_engine: Any = None
+        self._gpu_engine_disabled = False
+
+    def _get_gpu_engine(self, result: Any) -> Any | None:
+        if self._gpu_engine_disabled:
+            return None
+        if self._gpu_engine is not None:
+            return self._gpu_engine
+        if not getattr(result, "is_cuda", False):
+            return None
+        try:
+            from ._vllm_gpu_overlay import TRITON_AVAILABLE, V2GPUOverlayEngine
+
+            if not TRITON_AVAILABLE:
+                self._gpu_engine_disabled = True
+                return None
+            self._gpu_engine = V2GPUOverlayEngine(result.device)
+            return self._gpu_engine
+        except Exception:
+            self._gpu_engine_disabled = True
+            return None
+
+    def register_draft_bundle(
+        self,
+        request_id: str,
+        draft_token_ids: list[list[int]],
+        boundary_token_ids: list[list[int]],
+        prompt_token_count: int = 0,
+        *,
+        candidate_metadata: list[Mapping[str, Any]] | None = None,
+        external_request_id: str | None = None,
+    ) -> dict[str, Any]:
+        with self._alias_lock:
+            gpu = self._gpu_engine
+            if gpu is not None:
+                if gpu.has_slot(request_id):
+                    gpu.sync_request_to_store(request_id, self.store, release=True)
+                external_id = external_request_id or request_id
+                previous = self._request_aliases.get(external_id)
+                if previous is not None and previous != request_id and gpu.has_slot(previous):
+                    gpu.sync_request_to_store(previous, self.store, release=True)
+            return super().register_draft_bundle(
+                request_id,
+                draft_token_ids,
+                boundary_token_ids,
+                prompt_token_count,
+                candidate_metadata=candidate_metadata,
+                external_request_id=external_request_id,
+            )
+
+    def clear_request(self, request_id: str) -> dict[str, Any]:
+        with self._alias_lock:
+            gpu = self._gpu_engine
+            if gpu is not None:
+                internal_id = self._request_aliases.get(request_id, request_id)
+                if gpu.has_slot(internal_id):
+                    gpu.sync_request_to_store(internal_id, self.store, release=True)
+            return super().clear_request(request_id)
+
+    def clear_all(self) -> dict[str, Any]:
+        with self._alias_lock:
+            gpu = self._gpu_engine
+            if gpu is not None and gpu.has_any_slots():
+                gpu.sync_all_to_store(self.store, release=True)
+            return super().clear_all()
+
+    def status(self) -> dict[str, Any]:
+        with self._alias_lock:
+            gpu = self._gpu_engine
+            if gpu is not None and gpu.has_any_slots():
+                gpu.sync_all_to_store(self.store, release=False)
+            return super().status()
+
     def _collect_updates(
         self,
         request_ids: Sequence[Any],
@@ -1105,6 +1180,19 @@ class VLLMBoundaryOverlay(_VLLMDraftState):
             return result
         tokens_buf = getattr(all_token_ids, "gpu", all_token_ids)
         total_len_buf = getattr(total_len, "gpu", total_len)
+        with self._alias_lock:
+            gpu_engine = self._get_gpu_engine(result)
+            if gpu_engine is not None:
+                matched_rows = gpu_engine.apply(
+                    store,
+                    matched_rows,
+                    tokens_buf,
+                    total_len_buf,
+                    result,
+                    width,
+                )
+                if not matched_rows:
+                    return result
         state_indices = [state_idx for _, _, state_idx in matched_rows]
         if hasattr(total_len_buf, "tolist"):
             lengths = total_len_buf[state_indices].tolist()

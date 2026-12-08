@@ -640,6 +640,77 @@ class VLLMHTTPRoutesTest(unittest.IsolatedAsyncioTestCase):
         cleared = worker.self_speculation_clear_draft("actor")
         self.assertTrue(cleared["removed"])
 
+    def test_v2_gpu_engine_sync_roundtrip_on_replace_status_and_clear(self) -> None:
+        import numpy as np
+        from self_speculation.integrations.vllm import VLLMBoundaryOverlay
+
+        class FakeGPUEngine:
+            def __init__(self) -> None:
+                self.slots: set[str] = set()
+                self.apply_calls = 0
+
+            def has_slot(self, request_id: str) -> bool:
+                return request_id in self.slots
+
+            def has_any_slots(self) -> bool:
+                return bool(self.slots)
+
+            def apply(self, store, matched_rows, tokens_buf, total_len_buf, result, width):
+                self.apply_calls += 1
+                for batch_index, req_id, _ in matched_rows:
+                    self.slots.add(req_id)
+                    result[batch_index, : min(width, 2)] = [20, 21][:width]
+                return []
+
+            def sync_request_to_store(self, request_id: str, store, *, release: bool = False):
+                if request_id not in self.slots:
+                    return
+                if release:
+                    self.slots.discard(request_id)
+                store.apply_external_sync(
+                    request_id,
+                    fired=[0],
+                    scan_lengths=[4],
+                    last_boundaries=[2],
+                    last_offer_sequence_length=3,
+                    pending=((20, 21), 3, 0),
+                    steps=[[2, 2, 0]],
+                    counters=[1, 2, 0, 0, 0, 1, 2, 0],
+                )
+
+            def sync_all_to_store(self, store, *, release: bool = False):
+                for req_id in list(self.slots):
+                    self.sync_request_to_store(req_id, store, release=release)
+
+        overlay = VLLMBoundaryOverlay(3)
+        fake_gpu = FakeGPUEngine()
+        overlay._gpu_engine = fake_gpu
+        overlay.register_draft_bundle(
+            "r1", [[20, 21, 22]], [[10]], 2, candidate_metadata=[{"candidate_id": "c0", "sources": ["self-speculation"]}]
+        )
+        runner = SimpleNamespace(
+            req_states=SimpleNamespace(
+                req_id_to_index={"r1": 0},
+                all_token_ids=SimpleNamespace(gpu=np.zeros((1, 8), dtype=np.int32)),
+                total_len=SimpleNamespace(gpu=np.asarray([3], dtype=np.int32)),
+            )
+        )
+        result = np.asarray([[1, 2, 3]], dtype=np.int64)
+        out = overlay.apply_v2(runner, SimpleNamespace(req_ids=["r1"]), result)
+        self.assertEqual(fake_gpu.apply_calls, 1)
+        self.assertEqual(out.tolist(), [[20, 21, 3]])
+        # status() flushes active GPU slot without releasing it
+        snap = overlay.status()
+        self.assertEqual(snap["injections"], 1)
+        self.assertEqual(snap["accepted_draft_tokens"], 2)
+        self.assertTrue(fake_gpu.has_slot("r1"))
+        # clear_request() releases slot and returns synced verification outcome
+        cleared = overlay.clear_request("r1")
+        self.assertFalse(fake_gpu.has_slot("r1"))
+        self.assertTrue(cleared["removed"])
+        self.assertEqual(cleared["verification"]["num_accepted_draft_tokens"], 4)
+        self.assertEqual(cleared["verification"]["unresolved_draft_tokens"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()
