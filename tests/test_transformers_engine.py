@@ -301,5 +301,61 @@ class TransformersEngineTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(store.snapshot().active_requests, 0)
 
 
+class TransformersCandidateGeneratorTest(unittest.TestCase):
+    def test_get_candidates_transfers_only_incremental_tail_slices(self) -> None:
+        from self_speculation.engines.transformers import (
+            TransformersBoundaryCandidateGenerator,
+        )
+
+        slices_read: list[tuple[int, int]] = []
+
+        class TrackingRow:
+            def __init__(self, data: list[int]) -> None:
+                self._data = data
+
+            def tolist(self) -> list[int]:
+                return list(self._data)
+
+        class TrackingTensor:
+            def __init__(self, data: list[int]) -> None:
+                self._data = data
+                self.shape = (1, len(data))
+
+            def __getitem__(self, key):
+                row, col = key
+                assert row == 0 and isinstance(col, slice)
+                start = col.start or 0
+                stop = col.stop if col.stop is not None else len(self._data)
+                slices_read.append((start, stop))
+                return TrackingRow(self._data[start:stop])
+
+        store = BoundaryDraftStore(max_draft_tokens=4)
+        store.register_bundle(
+            DraftBundle(
+                "inc-req",
+                (
+                    DraftRequest(
+                        request_id="inc-req",
+                        token_ids=(20, 21),
+                        boundary=DraftBoundary(token_ids=(99,)),
+                        prompt_token_count=4,
+                    ),
+                ),
+            )
+        )
+        gen = TransformersBoundaryCandidateGenerator(
+            store, "inc-req", max_tokens=4, prefix_token_ids=()
+        )
+        t1 = TrackingTensor([1, 2, 3, 4, 5])
+        out1, _ = gen.get_candidates(t1)
+        self.assertIs(out1, t1)
+        self.assertEqual(slices_read, [(0, 5)])
+
+        t2 = TrackingTensor([1, 2, 3, 4, 5, 6])
+        out2, _ = gen.get_candidates(t2)
+        self.assertIs(out2, t2)
+        self.assertEqual(slices_read, [(0, 5), (5, 6)])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -24,6 +24,8 @@ class DeepSeekV3ToolCallParser:
     name: str = "deepseek_v3"
 
     def parse(self, text: str) -> tuple[ToolCall, ...]:
+        if "<｜tool▁call▁end｜>" not in text:
+            return ()
         calls: list[ToolCall] = []
         for index, match in enumerate(_CALL_RE.finditer(text)):
             tool_type = match.group("type").strip()

@@ -99,6 +99,7 @@ class TransformersBoundaryCandidateGenerator:
         self.proposed_tokens = 0
         self.accepted_tokens = 0
         self._last_candidate_length = 0
+        self._cached_tail: list[int] = []
 
     def get_candidates(self, input_ids: Any, **kwargs: Any) -> tuple[Any, None]:
         del kwargs
@@ -109,12 +110,18 @@ class TransformersBoundaryCandidateGenerator:
         if not self.store.has_request(self.request_id):
             self._last_candidate_length = 0
             return input_ids, None
-        tail = input_ids[0].tolist()
+        cur_len = int(input_ids.shape[1])
+        cached_len = len(self._cached_tail)
+        if cur_len < cached_len:
+            self._cached_tail.clear()
+            cached_len = 0
+        if cur_len > cached_len:
+            self._cached_tail.extend(input_ids[0, cached_len:cur_len].tolist())
         prefix_len = len(self.prefix_token_ids)
         proposal = self.store.offer(
             self.request_id,
-            tail,
-            sequence_length=prefix_len + len(tail),
+            self._cached_tail,
+            sequence_length=prefix_len + cur_len,
             max_tokens=self.max_tokens,
             prompt_offset=prefix_len,
         )
