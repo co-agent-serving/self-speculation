@@ -1100,6 +1100,77 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         await plane.submit_candidates(candidate_payload())
         self.assertEqual(len(feedback.bundles), 2)
 
+    async def test_fork_stops_early_on_max_calls_and_non_tool_trailing_text(self) -> None:
+        chunks_yielded = 0
+
+        class MultiCallEngine(ForkEngine):
+            async def stream(self, request):
+                nonlocal chunks_yielded
+                self.requests.append(request)
+                chunks_yielded = 0
+                seq = [
+                    StreamChunk(
+                        text='read","arguments":{"path":"a.txt"}}\n</tool_call>',
+                        token_ids=(1, 2, 3),
+                        logprobs=(
+                            TokenLogprob(token="read", logprob=-0.02),
+                            TokenLogprob(token="a.txt", logprob=-0.02),
+                            TokenLogprob(token="</tool_call>", logprob=-0.01),
+                        ),
+                        usage={"prompt_tokens": 35, "cache_read_tokens": 16},
+                    ),
+                    StreamChunk(
+                        text='\nNow let me explain what happened',
+                        token_ids=(4, 5, 6),
+                        logprobs=(
+                            TokenLogprob(token="Now", logprob=-1.2),
+                            TokenLogprob(token="explain", logprob=-1.2),
+                            TokenLogprob(token="...", logprob=-1.2),
+                        ),
+                    ),
+                    StreamChunk(
+                        text=' in great detail...',
+                        token_ids=(7, 8, 9),
+                    ),
+                ]
+                for item in seq:
+                    chunks_yielded += 1
+                    yield item
+
+        runner = SnapshotForkRunner(
+            MultiCallEngine(),
+            encode,
+            max_draft_tokens=64,
+            cache_policy="prefer",
+        )
+        # 1. max_calls=1 stops on the very chunk that closes </tool_call>.
+        draft1 = await runner.run(
+            {
+                **fork_payload(),
+                "options": {
+                    **fork_payload()["options"],
+                    "max_draft_tokens": 64,
+                    "max_calls": 1,
+                },
+            }
+        )
+        self.assertEqual(chunks_yielded, 1)
+        self.assertEqual([(c.name, c.arguments) for c in draft1.tool_calls], [("read", {"path": "a.txt"})])
+
+        # 2. Without max_calls, non-tool prose after </tool_call> stops on chunk 2 (not chunk 3).
+        draft2 = await runner.run(
+            {
+                **fork_payload(),
+                "options": {
+                    **fork_payload()["options"],
+                    "max_draft_tokens": 64,
+                },
+            }
+        )
+        self.assertEqual(chunks_yielded, 2)
+        self.assertEqual([(c.name, c.arguments) for c in draft2.tool_calls], [("read", {"path": "a.txt"})])
+        self.assertEqual(draft2.metadata["fork"]["logprobs"]["token_count"], 3)
+
 
 def candidate_payload():
     return {

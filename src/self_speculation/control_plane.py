@@ -727,6 +727,12 @@ class SnapshotForkRunner:
             ),
             self.max_draft_tokens,
         )
+        raw_max_calls = options.get("max_calls")
+        max_calls = (
+            _positive_integer(raw_max_calls, field="max_calls", fallback=0)
+            if raw_max_calls is not None
+            else None
+        )
         iterator = self.engine.stream(fork_request).__aiter__()
         decoded: list[ToolCall] = []
         first_chunk_ms: float | None = None
@@ -734,6 +740,8 @@ class SnapshotForkRunner:
         decoded_tokens = 0
         logprob_tokens: list[TokenLogprob] = []
         decoded_logprob_count = 0
+        trailing_after_call = ""
+        trailing_tokens = 0
         stopped_early = False
         cache_read_tokens = 0
         reported_prompt_tokens: int | None = None
@@ -742,7 +750,8 @@ class SnapshotForkRunner:
                 if first_chunk_ms is None:
                     first_chunk_ms = (time.perf_counter() - fork_built_at) * 1000
                 output_chunks += int(chunk.has_output)
-                decoded_tokens += max(len(chunk.token_ids), len(chunk.logprobs))
+                chunk_tokens = max(len(chunk.token_ids), len(chunk.logprobs))
+                decoded_tokens += chunk_tokens
                 logprob_tokens.extend(chunk.logprobs)
                 cache_read_tokens = max(
                     cache_read_tokens,
@@ -754,13 +763,33 @@ class SnapshotForkRunner:
                 if newly_decoded:
                     decoded.extend(newly_decoded)
                     decoded_logprob_count = len(logprob_tokens)
-                if (
-                    decoded
-                    and decoded_tokens >= effective_max_draft_tokens
-                    and (self.cache_policy != "required" or cache_read_tokens > 0)
+                    trailing_after_call = ""
+                    trailing_tokens = 0
+                elif decoded:
+                    trailing_after_call += chunk.text
+                    trailing_tokens += max(1, chunk_tokens)
+                if decoded and (
+                    self.cache_policy != "required" or cache_read_tokens > 0
                 ):
-                    stopped_early = True
-                    break
+                    reached_max_calls = (
+                        max_calls is not None
+                        and len(decoded) >= max_calls
+                        and (
+                            continuation.boundary != "<tool_call>"
+                            or "</tool_call>" in chunk.text
+                            or "</tool_call>" in trailing_after_call
+                            or trailing_tokens >= 3
+                        )
+                    )
+                    if (
+                        reached_max_calls
+                        or decoded_tokens >= effective_max_draft_tokens
+                        or _trailing_exited_tool_calls(
+                            trailing_after_call, continuation.boundary
+                        )
+                    ):
+                        stopped_early = True
+                        break
             if not stopped_early:
                 tail_decoded = decoder.finish()
                 if tail_decoded:
@@ -887,6 +916,24 @@ class SnapshotForkRunner:
                 },
             },
         )
+
+
+def _trailing_exited_tool_calls(trailing: str, boundary: str) -> bool:
+    """True when text after a completed call leaves a tagged tool-call envelope."""
+    if not trailing or not (boundary.startswith("<") and ">" in boundary):
+        return False
+    rest = trailing.lstrip()
+    if not rest:
+        return False
+    if boundary == "<tool_call>":
+        closing = "</tool_call>"
+        if rest.startswith(closing):
+            rest = rest[len(closing) :].lstrip()
+            if not rest:
+                return False
+        elif closing.startswith(rest):
+            return False
+    return not (rest.startswith(boundary) or boundary.startswith(rest))
 
 
 def _resolve_protocol(
