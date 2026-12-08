@@ -143,12 +143,16 @@ async def fit_request_to_context(
     max_context_tokens = engine.capabilities.max_context_tokens
     if max_context_tokens is None:
         return request, None
-    if not isinstance(engine, PromptCountingEngine):
-        raise EngineCapabilityError(
-            f"engine {engine.name!r} declares a context window but cannot count "
-            "the rendered prompt"
-        )
-    prompt_tokens = int(await engine.prompt_token_count(request))
+    raw_prompt_ids = request.extra.get("prompt_token_ids")
+    if isinstance(raw_prompt_ids, (list, tuple)):
+        prompt_tokens = len(raw_prompt_ids)
+    else:
+        if not isinstance(engine, PromptCountingEngine):
+            raise EngineCapabilityError(
+                f"engine {engine.name!r} declares a context window but cannot count "
+                "the rendered prompt"
+            )
+        prompt_tokens = int(await engine.prompt_token_count(request))
     if prompt_tokens < 0:
         raise ValueError("prompt_token_count must be non-negative")
     remaining = max_context_tokens - prompt_tokens

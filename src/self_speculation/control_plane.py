@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import math
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -519,6 +520,21 @@ class SnapshotForkRunner:
     _prewarm_events: dict[str, asyncio.Event] = field(
         default_factory=dict, init=False, repr=False
     )
+    _actor_prompt_token_ids: dict[str, list[int]] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _actor_prompt_text: dict[str, str] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _actor_generated_token_ids: dict[str, list[int]] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _prefill_ready: set[str] = field(
+        default_factory=set, init=False, repr=False
+    )
+    _token_seq_cache: dict[str, tuple[int, ...]] = field(
+        default_factory=dict, init=False, repr=False
+    )
 
     def __post_init__(self) -> None:
         if self.max_draft_tokens <= 0:
@@ -533,6 +549,8 @@ class SnapshotForkRunner:
         self,
         request_id: str,
         provider_payload: Mapping[str, Any],
+        *,
+        wait_for_prefill: bool = False,
     ) -> bool:
         """Pre-populate the per-request actor context cache from a proxied request."""
 
@@ -547,14 +565,87 @@ class SnapshotForkRunner:
         self._request_cache.pop(normalized, None)
         self._request_cache[normalized] = actor_request
         while len(self._request_cache) > self.max_cached_bases:
-            del self._request_cache[next(iter(self._request_cache))]
+            oldest = next(iter(self._request_cache))
+            del self._request_cache[oldest]
+            self._prefill_ready.discard(oldest)
+            self._actor_prompt_token_ids.pop(oldest, None)
+            self._actor_prompt_text.pop(oldest, None)
+            self._actor_generated_token_ids.pop(oldest, None)
+        if not wait_for_prefill or normalized in self._actor_prompt_token_ids:
+            self._prefill_ready.add(normalized)
+            waiter = self._prewarm_events.pop(normalized, None)
+            if waiter is not None:
+                waiter.set()
+        return True
+
+    def register_actor_token_ids(
+        self,
+        request_id: str,
+        prompt_token_ids: Sequence[int],
+        *,
+        prompt_text: str | None = None,
+    ) -> bool:
+        """Cache exact engine-native prompt token IDs and mark prefill ready."""
+
+        if self.max_cached_bases <= 0:
+            return False
+        normalized = str(request_id or "").strip()
+        if not normalized or not prompt_token_ids:
+            return False
+        ids = [int(token) for token in prompt_token_ids]
+        self._actor_prompt_token_ids.pop(normalized, None)
+        self._actor_prompt_token_ids[normalized] = ids
+        if prompt_text is not None:
+            self._actor_prompt_text[normalized] = str(prompt_text)
+        self._actor_generated_token_ids.setdefault(normalized, [])
+        while len(self._actor_prompt_token_ids) > self.max_cached_bases:
+            oldest = next(iter(self._actor_prompt_token_ids))
+            del self._actor_prompt_token_ids[oldest]
+            self._actor_prompt_text.pop(oldest, None)
+            self._actor_generated_token_ids.pop(oldest, None)
+        self.mark_actor_prefill_ready(normalized)
+        return True
+
+    def append_actor_generated_token_ids(
+        self,
+        request_id: str,
+        token_ids: Sequence[int],
+    ) -> bool:
+        """Append exact streamed Actor token IDs so forks avoid re-tokenization drift."""
+
+        if self.max_cached_bases <= 0:
+            return False
+        normalized = str(request_id or "").strip()
+        if not normalized or not token_ids:
+            return False
+        if (
+            normalized not in self._actor_prompt_token_ids
+            and normalized not in self._request_cache
+        ):
+            return False
+        buf = self._actor_generated_token_ids.setdefault(normalized, [])
+        cap = self.engine.capabilities.max_context_tokens or 131072
+        if len(buf) < cap:
+            remaining = cap - len(buf)
+            buf.extend(int(token) for token in token_ids[:remaining])
+        self.mark_actor_prefill_ready(normalized)
+        return True
+
+    def mark_actor_prefill_ready(self, request_id: str) -> None:
+        normalized = str(request_id or "").strip()
+        if not normalized:
+            return
+        self._prefill_ready.add(normalized)
         waiter = self._prewarm_events.pop(normalized, None)
         if waiter is not None:
             waiter.set()
-        return True
 
     def evict_cached_base(self, request_id: str) -> None:
         self._request_cache.pop(request_id, None)
+        self._actor_prompt_token_ids.pop(request_id, None)
+        self._actor_prompt_text.pop(request_id, None)
+        self._actor_generated_token_ids.pop(request_id, None)
+        self._prefill_ready.discard(request_id)
         for key in [k for k in self._base_cache if k[0] == request_id]:
             self._base_cache.pop(key, None)
         waiter = self._prewarm_events.pop(request_id, None)
@@ -565,7 +656,11 @@ class SnapshotForkRunner:
         self, request_id: str, timeout_s: float
     ) -> InferenceRequest | None:
         cached = self._request_cache.get(request_id)
-        if cached is not None or timeout_s <= 0 or self.max_cached_bases <= 0:
+        if (
+            (cached is not None and request_id in self._prefill_ready)
+            or timeout_s <= 0
+            or self.max_cached_bases <= 0
+        ):
             return cached
         event = self._prewarm_events.get(request_id)
         if event is None:
@@ -580,6 +675,20 @@ class SnapshotForkRunner:
                 self._prewarm_events.pop(request_id, None)
         return self._request_cache.get(request_id)
 
+    async def _cached_tokenize(self, text: str) -> tuple[int, ...]:
+        if not text:
+            return ()
+        cached = self._token_seq_cache.get(text)
+        if cached is not None:
+            return cached
+        encoded = self.tokenizer(text)
+        if inspect.isawaitable(encoded):
+            encoded = await encoded
+        result = tuple(int(item) for item in encoded)
+        if len(self._token_seq_cache) < 256:
+            self._token_seq_cache[text] = result
+        return result
+
     def _resolve_actor_request(
         self,
         request_id: str,
@@ -593,6 +702,7 @@ class SnapshotForkRunner:
         if self.max_cached_bases > 0:
             self._request_cache.pop(request_id, None)
             self._request_cache[request_id] = actor_request
+            self._prefill_ready.add(request_id)
             while len(self._request_cache) > self.max_cached_bases:
                 del self._request_cache[next(iter(self._request_cache))]
         return actor_request
@@ -608,6 +718,9 @@ class SnapshotForkRunner:
             return await render_fork_base(
                 actor_request, prompt_renderer=renderer
             )
+        exact_prompt_text = self._actor_prompt_text.get(actor_request.request_id)
+        if exact_prompt_text is not None:
+            return exact_prompt_text
         cache_key = (actor_request.request_id, renderer_key)
         cached = self._base_cache.get(cache_key)
         if cached is not None and cached[0] is actor_request:
@@ -645,7 +758,10 @@ class SnapshotForkRunner:
         if not isinstance(options, Mapping):
             raise ValueError("options must be an object")
 
-        if not context and request_id not in self._request_cache:
+        if not context and (
+            request_id not in self._request_cache
+            or request_id not in self._prefill_ready
+        ):
             wait_s = self.prewarm_wait_s
             raw_wait_ms = options.get("prewarm_wait_ms")
             if isinstance(raw_wait_ms, (int, float)) and not isinstance(raw_wait_ms, bool) and raw_wait_ms > 0:
@@ -755,12 +871,48 @@ class SnapshotForkRunner:
             and not stop_sequences
             and resolution is not None
             and resolution.profile.close_text
-            and self.engine.name in ("vllm", "sglang")
+            and self.engine.capabilities.stop_str_in_output
         ):
             stop_sequences = (resolution.profile.close_text,)
             extra.setdefault("include_stop_str_in_output", True)
             extra.setdefault("skip_special_tokens", False)
-        if self.prompt_token_id_renderer is not None:
+        used_exact_token_ids = False
+        actor_prompt_ids = (
+            self._actor_prompt_token_ids.get(request_id)
+            if actor_request.prompt is None
+            else None
+        )
+        if actor_prompt_ids is not None:
+            gen_ids = list(self._actor_generated_token_ids.get(request_id) or ())
+            close_ids: tuple[int, ...] = ()
+            if continuation.reasoning_format is not None:
+                envelope = next(
+                    (
+                        item
+                        for item in self.continuation_planner.envelopes
+                        if item.name == continuation.reasoning_format
+                    ),
+                    None,
+                )
+                if envelope is not None:
+                    close_ids = await self._cached_tokenize(envelope.close)
+            boundary_ids = await self._cached_tokenize(continuation.boundary)
+            close_pos = _find_subsequence(gen_ids, close_ids) if close_ids else -1
+            search_start = close_pos + len(close_ids) if close_pos >= 0 else 0
+            if boundary_ids and (not close_ids or close_pos >= 0):
+                if _find_subsequence(gen_ids[search_start:], boundary_ids) >= 0:
+                    raise ValueError(
+                        "self-speculation fork superseded by actor tool call"
+                    )
+            suffix_text = (
+                continuation.decoder_prefix
+                if close_pos >= 0
+                else continuation.forced_suffix
+            )
+            suffix_ids = await self._cached_tokenize(suffix_text)
+            extra["prompt_token_ids"] = [*actor_prompt_ids, *gen_ids, *suffix_ids]
+            used_exact_token_ids = True
+        elif self.prompt_token_id_renderer is not None:
             rendered_ids = self.prompt_token_id_renderer(
                 actor_request,
                 continuation.observed_text,
@@ -960,6 +1112,7 @@ class SnapshotForkRunner:
                     "first_chunk_ms": first_chunk_ms,
                     "output_chunks": output_chunks,
                     "decoded_tokens": decoded_tokens,
+                    "exact_token_ids": used_exact_token_ids,
                     "logprobs": logprob_observation,
                     "cache": cache_evidence.to_mapping(),
                     "probe": {
@@ -994,6 +1147,26 @@ class SnapshotForkRunner:
                 },
             },
         )
+
+
+def _find_subsequence(haystack: Sequence[int], needle: Sequence[int]) -> int:
+    if not needle or len(needle) > len(haystack):
+        return -1
+    first = needle[0]
+    width = len(needle)
+    limit = len(haystack) - width + 1
+    needle_list = list(needle)
+    haystack_list = haystack if isinstance(haystack, list) else list(haystack)
+    idx = 0
+    while idx < limit:
+        try:
+            pos = haystack_list.index(first, idx, limit)
+        except ValueError:
+            return -1
+        if haystack_list[pos : pos + width] == needle_list:
+            return pos
+        idx = pos + 1
+    return -1
 
 
 def _trailing_exited_tool_calls(trailing: str, boundary: str) -> bool:
@@ -1143,6 +1316,8 @@ class SelfSpeculationControlPlane:
         self,
         request_id: str,
         provider_payload: Mapping[str, Any],
+        *,
+        wait_for_prefill: bool = False,
     ) -> bool:
         """Cache an actor's provider payload so the first fork can omit context."""
 
@@ -1152,8 +1327,49 @@ class SelfSpeculationControlPlane:
         if not normalized or normalized in self._closed_requests:
             return False
         return self.fork_runner.register_actor_context(
-            normalized, provider_payload
+            normalized, provider_payload, wait_for_prefill=wait_for_prefill
         )
+
+    def register_actor_token_ids(
+        self,
+        request_id: str,
+        prompt_token_ids: Sequence[int],
+        *,
+        prompt_text: str | None = None,
+    ) -> bool:
+        """Cache exact engine-native prompt token IDs and mark prefill ready."""
+
+        if self.fork_runner is None:
+            return False
+        normalized = str(request_id or "").strip()
+        if not normalized or normalized in self._closed_requests:
+            return False
+        return self.fork_runner.register_actor_token_ids(
+            normalized, prompt_token_ids, prompt_text=prompt_text
+        )
+
+    def append_actor_generated_token_ids(
+        self,
+        request_id: str,
+        token_ids: Sequence[int],
+    ) -> bool:
+        """Append exact streamed Actor token IDs for drift-free prefix forks."""
+
+        if self.fork_runner is None:
+            return False
+        normalized = str(request_id or "").strip()
+        if not normalized or normalized in self._closed_requests:
+            return False
+        return self.fork_runner.append_actor_generated_token_ids(
+            normalized, token_ids
+        )
+
+    def mark_actor_prefill_ready(self, request_id: str) -> None:
+        if self.fork_runner is None:
+            return
+        normalized = str(request_id or "").strip()
+        if normalized:
+            self.fork_runner.mark_actor_prefill_ready(normalized)
 
     async def submit_candidates(
         self, payload: Mapping[str, Any]

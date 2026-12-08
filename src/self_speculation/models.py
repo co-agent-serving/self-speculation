@@ -174,6 +174,7 @@ class EngineCapabilities:
     prefix_cache: bool | None = None
     cache_read_reporting: bool = False
     draft_feedback: bool = False
+    stop_str_in_output: bool = False
     max_context_tokens: int | None = None
 
     def __post_init__(self) -> None:

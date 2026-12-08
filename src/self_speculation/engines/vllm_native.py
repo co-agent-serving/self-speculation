@@ -81,6 +81,7 @@ class VLLMNativeEngine:
             logprobs=True,
             prefix_cache=prefix_cache,
             cache_read_reporting=True,
+            stop_str_in_output=True,
             max_context_tokens=max_context_tokens,
         )
 
@@ -112,6 +113,16 @@ class VLLMNativeEngine:
             options.setdefault("temperature", request.temperature)
         if request.stop:
             options.setdefault("stop", list(request.stop))
+        if "include_stop_str_in_output" in request.extra:
+            options.setdefault(
+                "include_stop_str_in_output",
+                bool(request.extra["include_stop_str_in_output"]),
+            )
+        if "skip_special_tokens" in request.extra:
+            options.setdefault(
+                "skip_special_tokens",
+                bool(request.extra["skip_special_tokens"]),
+            )
 
         mode: OutputMode = "cumulative"
         try:

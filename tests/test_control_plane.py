@@ -1313,11 +1313,20 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(engine.requests), 1)
         self.assertTrue(engine.requests[0].prompt.startswith("PREWARMED_ZERO_CHUNK"))
 
-    async def test_max_calls_one_sets_vllm_stop_sequence_with_include_stop_str(self) -> None:
-        class RecordingVLLMEngine(ForkEngine):
-            name = "vllm"
+    async def test_max_calls_one_sets_stop_sequence_from_engine_capability(self) -> None:
+        class StopCapableEngine(ForkEngine):
+            name = "custom-engine"
+            capabilities = EngineCapabilities(
+                prompt=True,
+                chat=True,
+                token_ids=True,
+                logprobs=True,
+                prefix_cache=True,
+                cache_read_reporting=True,
+                stop_str_in_output=True,
+            )
 
-        engine = RecordingVLLMEngine()
+        engine = StopCapableEngine()
         runner = SnapshotForkRunner(engine, encode, max_draft_tokens=32, cache_policy="prefer")
         draft = await runner.run({
             **fork_payload(),
@@ -1414,6 +1423,109 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(stream_exhausted)
         self.assertEqual(draft.metadata["fork"]["cache"]["reused_tokens"], 128)
         self.assertEqual(draft.tool_calls[0].arguments["path"], "done.txt")
+
+    async def test_exact_actor_token_ids_and_prefill_ready_gating(self) -> None:
+        feedback = RecordingBundleFeedback()
+        engine = ForkEngine()
+        plane = SelfSpeculationControlPlane(
+            feedback,
+            CandidateBundleBuilder(encode, max_draft_tokens=32),
+            fork_runner=SnapshotForkRunner(
+                engine,
+                encode,
+                max_draft_tokens=32,
+                cache_policy="prefer",
+                prewarm_wait_s=0.5,
+            ),
+        )
+        # Register actor context with wait_for_prefill=True: 0-chunk fork must wait until prefill finishes.
+        self.assertTrue(
+            plane.register_actor_context(
+                "actor-exact",
+                {
+                    "model": "tiny",
+                    "messages": [{"role": "user", "content": "read file"}],
+                },
+                wait_for_prefill=True,
+            )
+        )
+        payload = {
+            "request_id": "actor-exact",
+            "context": {},
+            "snapshot": {
+                "generated_text": "",
+                "content": "",
+                "reasoning": "",
+                "chunk_count": 0,
+                "output_chunk_count": 0,
+                "attempt": 1,
+            },
+            "options": {
+                **fork_payload()["options"],
+                "actor_profile": "tagged_json",
+                "prewarm_wait_ms": 500,
+            },
+        }
+        fork_task = asyncio.create_task(plane.fork(payload))
+        await asyncio.sleep(0.02)
+        self.assertFalse(fork_task.done())
+
+        # Engine finishes prefill and reports exact prompt_token_ids + prompt_text (with open <think>).
+        prompt_ids = [1001, 1002, 1003]
+        self.assertTrue(
+            plane.register_actor_token_ids(
+                "actor-exact",
+                prompt_ids,
+                prompt_text="<|im_start|>assistant\n<think>",
+            )
+        )
+        receipt = await asyncio.wait_for(fork_task, timeout=0.5)
+        self.assertTrue(receipt.registered)
+        req1 = engine.requests[0]
+        self.assertEqual(req1.extra["prompt_token_ids"][:3], prompt_ids)
+        self.assertTrue(
+            receipt.details["bundle"]["candidates"][0]["fork"]["exact_token_ids"]
+        )
+
+        # Append exact generated CoT token IDs (arbitrary IDs that would drift if re-tokenized from text).
+        cot_ids = [9901, 9902, 9903]
+        self.assertTrue(plane.append_actor_generated_token_ids("actor-exact", cot_ids))
+        payload2 = {
+            **payload,
+            "snapshot": {
+                "generated_text": "thinking text",
+                "content": "",
+                "reasoning": "thinking text",
+                "chunk_count": 2,
+                "output_chunk_count": 2,
+                "attempt": 2,
+            },
+        }
+        await plane.fork(payload2)
+        req2 = engine.requests[1]
+        expected_suffix = list(encode("\n</think>\n\n<tool_call>\n{\"name\":\""))
+        self.assertEqual(req2.extra["prompt_token_ids"], [*prompt_ids, *cot_ids, *expected_suffix])
+
+        # Once Actor emits </think>, fork must append only tool_prefix without duplicating </think>.
+        self.assertTrue(
+            plane.append_actor_generated_token_ids("actor-exact", encode("</think>\n"))
+        )
+        payload3 = {**payload2, "snapshot": {**payload2["snapshot"], "attempt": 3}}
+        await plane.fork(payload3)
+        req3 = engine.requests[2]
+        expected_tool_prefix = list(encode("<tool_call>\n{\"name\":\""))
+        self.assertEqual(
+            req3.extra["prompt_token_ids"],
+            [*prompt_ids, *cot_ids, *encode("</think>\n"), *expected_tool_prefix],
+        )
+
+        # Once Actor emits <tool_call>, fork must abort cleanly instead of duplicating boundary.
+        self.assertTrue(
+            plane.append_actor_generated_token_ids("actor-exact", encode("<tool_call>"))
+        )
+        payload4 = {**payload2, "snapshot": {**payload2["snapshot"], "attempt": 4}}
+        with self.assertRaisesRegex(ValueError, "superseded by actor tool call"):
+            await plane.fork(payload4)
 
 
 def candidate_payload():

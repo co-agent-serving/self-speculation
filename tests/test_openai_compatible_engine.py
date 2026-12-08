@@ -262,6 +262,39 @@ class OpenAICompatibleEngineTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(body["add_special_tokens"])
         await client.aclose()
 
+    async def test_fit_request_to_context_uses_exact_prompt_token_ids_o1(self) -> None:
+        counter_calls = 0
+
+        def fail_counter(_request: InferenceRequest) -> int:
+            nonlocal counter_calls
+            counter_calls += 1
+            return 99999
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(500)))
+        vllm = VLLMEngine(
+            "http://engine/v1",
+            client=client,
+            max_context_tokens=16,
+            prompt_token_counter=fail_counter,
+        )
+        sglang = SGLangEngine("http://engine/v1", client=client)
+        generic = OpenAICompatibleEngine("http://engine/v1", client=client)
+        self.assertTrue(vllm.capabilities.stop_str_in_output)
+        self.assertTrue(sglang.capabilities.stop_str_in_output)
+        self.assertFalse(generic.capabilities.stop_str_in_output)
+
+        request = InferenceRequest(
+            prompt="a" * 500,
+            max_tokens=10,
+            extra={"prompt_token_ids": [1, 2, 3, 4, 5, 6]},
+        )
+        fitted, budget = await fit_request_to_context(vllm, request)
+        self.assertEqual(counter_calls, 0)
+        self.assertIsNotNone(budget)
+        self.assertEqual(budget.prompt_tokens, 6)
+        self.assertEqual(fitted.max_tokens, 10)
+        await client.aclose()
+
 
 if __name__ == "__main__":
     unittest.main()

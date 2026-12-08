@@ -7,6 +7,26 @@ import json
 from collections.abc import AsyncIterator, Mapping
 from typing import Any, Awaitable, Callable, TYPE_CHECKING
 
+try:
+    import orjson as _orjson
+except ImportError:  # pragma: no cover - optional fast path
+    _orjson = None  # type: ignore[assignment]
+
+
+def _json_dumps_bytes(value: Any) -> bytes:
+    if _orjson is not None:
+        return _orjson.dumps(value)
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def _json_loads(data: str) -> Any:
+    if _orjson is not None:
+        try:
+            return _orjson.loads(data)
+        except ValueError as error:
+            raise json.JSONDecodeError(str(error), data, 0) from error
+    return json.loads(data)
+
 from ..models import (
     EngineCapabilities,
     InferenceRequest,
@@ -156,6 +176,7 @@ class OpenAICompatibleEngine:
         choice_index: int = 0,
         prefix_cache: bool | None = None,
         cache_read_reporting: bool = False,
+        stop_str_in_output: bool = False,
         request_id_field: str | None = None,
         max_context_tokens: int | None = None,
         prompt_token_counter: PromptTokenCounter | None = None,
@@ -181,6 +202,7 @@ class OpenAICompatibleEngine:
             logprobs=True,
             prefix_cache=prefix_cache,
             cache_read_reporting=cache_read_reporting,
+            stop_str_in_output=stop_str_in_output,
             max_context_tokens=max_context_tokens,
         )
         self._client = client or module.AsyncClient(
@@ -317,11 +339,14 @@ class OpenAICompatibleEngine:
 
     async def stream(self, request: InferenceRequest) -> AsyncIterator[StreamChunk]:
         url, body = self._payload(request)
+        headers = self._headers()
+        if not any(key.lower() == "content-type" for key in headers):
+            headers["Content-Type"] = "application/json"
         async with self._client.stream(
             "POST",
             url,
-            json=body,
-            headers=self._headers(),
+            content=_json_dumps_bytes(body),
+            headers=headers,
             timeout=self.timeout,
         ) as response:
             response.raise_for_status()
@@ -333,7 +358,7 @@ class OpenAICompatibleEngine:
                 if data == "[DONE]":
                     break
                 try:
-                    payload = json.loads(data)
+                    payload = _json_loads(data)
                 except json.JSONDecodeError as error:
                     raise OpenAIStreamError(f"invalid SSE JSON: {data[:200]}") from error
                 if not isinstance(payload, Mapping):
@@ -360,6 +385,7 @@ class VLLMEngine(OpenAICompatibleEngine):
         kwargs.setdefault("name", "vllm")
         kwargs.setdefault("request_id_field", "request_id")
         kwargs.setdefault("cache_read_reporting", True)
+        kwargs.setdefault("stop_str_in_output", True)
         super().__init__(base_url, **kwargs)
 
 
@@ -368,6 +394,7 @@ class SGLangEngine(OpenAICompatibleEngine):
         kwargs.setdefault("name", "sglang")
         kwargs.setdefault("request_id_field", "rid")
         kwargs.setdefault("cache_read_reporting", True)
+        kwargs.setdefault("stop_str_in_output", True)
         super().__init__(base_url, **kwargs)
 
 
