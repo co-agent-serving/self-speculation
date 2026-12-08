@@ -768,7 +768,7 @@ class SnapshotForkRunner:
             wait_s = self.prewarm_wait_s
             raw_wait_ms = options.get("prewarm_wait_ms")
             if isinstance(raw_wait_ms, (int, float)) and not isinstance(raw_wait_ms, bool) and raw_wait_ms > 0:
-                wait_s = max(wait_s, min(2.0, float(raw_wait_ms) / 1000.0))
+                wait_s = max(wait_s, min(4.0, float(raw_wait_ms) / 1000.0))
             if wait_s > 0:
                 wait_t0 = time.perf_counter()
                 await self._wait_for_prewarmed_context(request_id, wait_s)
