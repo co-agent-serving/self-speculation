@@ -3,8 +3,26 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import json
 from typing import Any, TYPE_CHECKING
 from urllib.parse import quote
+
+try:
+    import orjson as _orjson
+except ImportError:  # pragma: no cover - optional fast path
+    _orjson = None  # type: ignore[assignment]
+
+
+def _json_dumps_bytes(value: Any) -> bytes:
+    if _orjson is not None:
+        return _orjson.dumps(value)
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def _json_loads_bytes(data: bytes) -> Any:
+    if _orjson is not None:
+        return _orjson.loads(data)
+    return json.loads(data)
 
 from .base import DraftBundle, DraftReceipt, DraftRequest, DraftVerificationOutcome
 from .callable import normalize_draft_receipt
@@ -127,7 +145,7 @@ class HTTPDraftFeedback:
         if not response.content:
             return None
         try:
-            payload = response.json()
+            payload = _json_loads_bytes(response.content)
         except ValueError as error:
             raise DraftFeedbackHTTPError("draft sidecar returned invalid JSON") from error
         if isinstance(payload, Mapping):
@@ -137,10 +155,12 @@ class HTTPDraftFeedback:
         return payload
 
     async def submit(self, bundle: DraftBundle) -> DraftReceipt:
+        headers = self._headers()
+        headers.setdefault("Content-Type", "application/json")
         response = await self._client.post(
             self._url(self.submit_path),
-            json=dict(self.submit_payload(bundle)),
-            headers=self._headers(),
+            content=_json_dumps_bytes(dict(self.submit_payload(bundle))),
+            headers=headers,
             timeout=self.timeout,
         )
         response.raise_for_status()
@@ -151,12 +171,14 @@ class HTTPDraftFeedback:
         self, request_id: str
     ) -> DraftVerificationOutcome | None:
         payload = self.clear_payload(request_id)
+        headers = self._headers()
         request_kwargs: dict[str, Any] = {
-            "headers": self._headers(),
+            "headers": headers,
             "timeout": self.timeout,
         }
         if payload is not None:
-            request_kwargs["json"] = dict(payload)
+            headers.setdefault("Content-Type", "application/json")
+            request_kwargs["content"] = _json_dumps_bytes(dict(payload))
         response = await self._client.request(
             self.clear_method,
             self._url(self.clear_path, request_id),

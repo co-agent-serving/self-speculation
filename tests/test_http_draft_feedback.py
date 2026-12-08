@@ -56,6 +56,8 @@ class HTTPDraftFeedbackTest(unittest.IsolatedAsyncioTestCase):
         body = json.loads(requests[0].content)
         self.assertEqual(str(requests[0].url), "http://engine/drafts")
         self.assertEqual(requests[0].headers["authorization"], "Bearer secret")
+        self.assertEqual(requests[0].headers["content-type"], "application/json")
+        self.assertNotIn(b": ", requests[0].content)
         self.assertEqual(body["drafts"][0]["boundary"]["token_ids"], [9])
         self.assertEqual(body["drafts"][0]["tool_calls"][0]["name"], "search")
         self.assertEqual(receipt.accepted_token_count, 2)

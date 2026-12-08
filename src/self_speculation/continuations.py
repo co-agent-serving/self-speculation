@@ -72,13 +72,19 @@ def _active_envelope(
     generated = _unclosed_envelope(generated_text, envelopes)
     if generated is not None:
         return generated
-    trailing = [
-        (position, envelope)
-        for envelope in envelopes
-        if (position := base_prompt.rfind(envelope.open))
-        > base_prompt.rfind(envelope.close)
-        and not base_prompt[position + len(envelope.open) :].strip()
-    ]
+    stripped = base_prompt.rstrip()
+    if not stripped:
+        return None
+    trailing: list[tuple[int, ReasoningEnvelope]] = []
+    for envelope in envelopes:
+        open_trimmed = envelope.open.rstrip()
+        if not open_trimmed or not stripped.endswith(open_trimmed):
+            continue
+        position = len(stripped) - len(open_trimmed)
+        if base_prompt.startswith(envelope.open, position) and (
+            envelope.close not in base_prompt[position:]
+        ):
+            trailing.append((position, envelope))
     for position, envelope in sorted(
         trailing, key=lambda item: item[0], reverse=True
     ):

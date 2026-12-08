@@ -34,6 +34,8 @@ MAX_DRAFT_POOL = 4096
 MAX_K = 32
 MAX_LOG_STEPS = 512
 NUM_COUNTERS = 8
+CAND_META_ROWS = 8
+SLOT_STATE_WORDS = 7 + NUM_COUNTERS  # 7 scalars + 8 counters = 15 int32s
 RING_DEPTH = 16
 
 
@@ -49,30 +51,14 @@ if TRITON_AVAILABLE:
         total_len_ptr,
         result_ptr,
         result_stride0,
-        # Slot configuration & candidate pools
-        slot_num_cands_ptr,
-        cand_prompt_len_ptr,
-        cand_bound_off_ptr,
-        cand_bound_len_ptr,
-        cand_draft_off_ptr,
-        cand_draft_len_ptr,
+        # Packed per-slot candidate metadata [MAX_SLOTS, 8, MAX_CANDS] & token pools
+        cand_meta_ptr,
         bound_pool_ptr,
         draft_pool_ptr,
-        # Mutable per-candidate GPU state
-        cand_fired_ptr,
-        cand_scan_len_ptr,
-        cand_last_bound_ptr,
-        # Mutable per-slot GPU state
-        slot_last_offer_len_ptr,
-        slot_has_pending_ptr,
-        slot_pending_seq_len_ptr,
-        slot_pending_cand_idx_ptr,
-        slot_pending_len_ptr,
+        # Packed per-slot scalar state + counters [MAX_SLOTS, 15], pending tokens & step log
+        slot_state_ptr,
         slot_pending_tokens_ptr,
-        # Verification step log & counters
-        slot_step_count_ptr,
         slot_step_log_ptr,
-        slot_counters_ptr,
         # Runtime scalars
         width: tl.int32,
         inject_window: tl.int32,
@@ -81,7 +67,7 @@ if TRITON_AVAILABLE:
         MAX_DRAFT_POOL_C: tl.constexpr,
         MAX_K_C: tl.constexpr,
         MAX_LOG_STEPS_C: tl.constexpr,
-        NUM_COUNTERS_C: tl.constexpr,
+        SLOT_STATE_WORDS_C: tl.constexpr,
     ):
         pid = tl.program_id(0)
         batch_idx = tl.load(dispatch_batch_ptr + pid).to(tl.int64)
@@ -91,18 +77,28 @@ if TRITON_AVAILABLE:
 
         if seq_len > 0:
             tok_row_ptr = all_token_ids_ptr + state_idx * all_token_ids_stride0
-            cand_base = slot * MAX_CANDS_C
+            meta_base = slot * (8 * MAX_CANDS_C)
+            prompt_len_ptr = cand_meta_ptr + meta_base
+            bound_off_ptr = cand_meta_ptr + meta_base + MAX_CANDS_C
+            bound_len_ptr = cand_meta_ptr + meta_base + 2 * MAX_CANDS_C
+            draft_off_ptr = cand_meta_ptr + meta_base + 3 * MAX_CANDS_C
+            draft_len_ptr = cand_meta_ptr + meta_base + 4 * MAX_CANDS_C
+            fired_ptr = cand_meta_ptr + meta_base + 5 * MAX_CANDS_C
+            scan_len_ptr = cand_meta_ptr + meta_base + 6 * MAX_CANDS_C
+            last_bound_ptr = cand_meta_ptr + meta_base + 7 * MAX_CANDS_C
+
             bound_base = slot * MAX_BOUND_POOL_C
             draft_base = slot * MAX_DRAFT_POOL_C
             pend_tok_base = slot * MAX_K_C
-            ctr_base = slot * NUM_COUNTERS_C
+            st_ptr = slot_state_ptr + slot * SLOT_STATE_WORDS_C
+            ctr_ptr = st_ptr + 7
 
             # 1. Resolve any pending proposal from a previous step.
-            has_pending = tl.load(slot_has_pending_ptr + slot)
+            has_pending = tl.load(st_ptr + 2)
             if has_pending != 0:
-                pend_seq = tl.load(slot_pending_seq_len_ptr + slot)
+                pend_seq = tl.load(st_ptr + 3)
                 if seq_len > pend_seq:
-                    pend_len = tl.load(slot_pending_len_ptr + slot)
+                    pend_len = tl.load(st_ptr + 5)
                     emitted = seq_len - pend_seq
                     cmp_limit = tl.where(emitted < pend_len, emitted, pend_len)
                     accepted = tl.zeros((), dtype=tl.int32)
@@ -115,49 +111,39 @@ if TRITON_AVAILABLE:
                         else:
                             matching = tl.zeros((), dtype=tl.int32)
 
-                    step_idx = tl.load(slot_step_count_ptr + slot)
+                    step_idx = tl.load(st_ptr + 6)
                     if step_idx < MAX_LOG_STEPS_C:
                         log_off = (slot * MAX_LOG_STEPS_C + step_idx) * 3
-                        pend_cand = tl.load(slot_pending_cand_idx_ptr + slot)
+                        pend_cand = tl.load(st_ptr + 4)
                         tl.store(slot_step_log_ptr + log_off, pend_len)
                         tl.store(slot_step_log_ptr + log_off + 1, accepted)
                         tl.store(slot_step_log_ptr + log_off + 2, pend_cand)
-                        tl.store(slot_step_count_ptr + slot, step_idx + 1)
+                        tl.store(st_ptr + 6, step_idx + 1)
 
                     rejected = pend_len - accepted
-                    tl.store(
-                        slot_counters_ptr + ctr_base + 5,
-                        tl.load(slot_counters_ptr + ctr_base + 5) + 1,
-                    )
-                    tl.store(
-                        slot_counters_ptr + ctr_base + 6,
-                        tl.load(slot_counters_ptr + ctr_base + 6) + accepted,
-                    )
-                    tl.store(
-                        slot_counters_ptr + ctr_base + 7,
-                        tl.load(slot_counters_ptr + ctr_base + 7) + rejected,
-                    )
-                    tl.store(slot_has_pending_ptr + slot, tl.zeros((), dtype=tl.int32))
+                    tl.store(ctr_ptr + 5, tl.load(ctr_ptr + 5) + 1)
+                    tl.store(ctr_ptr + 6, tl.load(ctr_ptr + 6) + accepted)
+                    tl.store(ctr_ptr + 7, tl.load(ctr_ptr + 7) + rejected)
+                    tl.store(st_ptr + 2, tl.zeros((), dtype=tl.int32))
 
             # 2. Skip if we already proposed at this exact sequence length.
-            last_offer = tl.load(slot_last_offer_len_ptr + slot)
+            last_offer = tl.load(st_ptr + 1)
             if last_offer != seq_len:
-                num_cands = tl.load(slot_num_cands_ptr + slot)
+                num_cands = tl.load(st_ptr + 0)
                 c = tl.zeros((), dtype=tl.int32)
                 proposed_found = tl.zeros((), dtype=tl.int32)
 
                 while (c < num_cands) & (proposed_found == 0):
-                    c_off = cand_base + c
-                    fired = tl.load(cand_fired_ptr + c_off)
+                    fired = tl.load(fired_ptr + c)
                     if fired == 0:
-                        p_len = tl.load(cand_prompt_len_ptr + c_off)
+                        p_len = tl.load(prompt_len_ptr + c)
                         prompt_start = tl.where(p_len < seq_len, p_len, seq_len)
-                        b_len = tl.load(cand_bound_len_ptr + c_off)
+                        b_len = tl.load(bound_len_ptr + c)
 
                         if (b_len > 0) & ((seq_len - prompt_start) >= b_len):
-                            b_off = bound_base + tl.load(cand_bound_off_ptr + c_off)
-                            scan_len = tl.load(cand_scan_len_ptr + c_off)
-                            last_b = tl.load(cand_last_bound_ptr + c_off)
+                            b_off = bound_base + tl.load(bound_off_ptr + c)
+                            scan_len = tl.load(scan_len_ptr + c)
+                            last_b = tl.load(last_bound_ptr + c)
 
                             # Incremental boundary search (identical to _find_boundary_abs).
                             if (scan_len <= 0) | (seq_len < scan_len):
@@ -192,21 +178,18 @@ if TRITON_AVAILABLE:
                                     pos -= 1
                                 if found >= 0:
                                     last_b = found
-                                tl.store(cand_last_bound_ptr + c_off, last_b)
-                                tl.store(cand_scan_len_ptr + c_off, seq_len)
+                                tl.store(last_bound_ptr + c, last_b)
+                                tl.store(scan_len_ptr + c, seq_len)
 
                             if last_b >= prompt_start:
                                 body_start = last_b + b_len
                                 gen_body_len = seq_len - body_start
                                 if gen_body_len > inject_window:
-                                    tl.store(cand_fired_ptr + c_off, tl.full((), 1, dtype=tl.int32))
-                                    tl.store(
-                                        slot_counters_ptr + ctr_base + 3,
-                                        tl.load(slot_counters_ptr + ctr_base + 3) + 1,
-                                    )
+                                    tl.store(fired_ptr + c, tl.full((), 1, dtype=tl.int32))
+                                    tl.store(ctr_ptr + 3, tl.load(ctr_ptr + 3) + 1)
                                 else:
-                                    d_off = draft_base + tl.load(cand_draft_off_ptr + c_off)
-                                    d_len = tl.load(cand_draft_len_ptr + c_off)
+                                    d_off = draft_base + tl.load(draft_off_ptr + c)
+                                    d_len = tl.load(draft_len_ptr + c)
                                     pfx_limit = tl.where(gen_body_len < d_len, gen_body_len, d_len)
                                     common = tl.zeros((), dtype=tl.int32)
                                     pfx_ok = tl.full((), 1, dtype=tl.int32)
@@ -221,28 +204,16 @@ if TRITON_AVAILABLE:
                                             pfx_ok = tl.zeros((), dtype=tl.int32)
 
                                     if common != gen_body_len:
-                                        tl.store(
-                                            cand_fired_ptr + c_off,
-                                            tl.full((), 1, dtype=tl.int32),
-                                        )
-                                        tl.store(
-                                            slot_counters_ptr + ctr_base + 2,
-                                            tl.load(slot_counters_ptr + ctr_base + 2) + 1,
-                                        )
+                                        tl.store(fired_ptr + c, tl.full((), 1, dtype=tl.int32))
+                                        tl.store(ctr_ptr + 2, tl.load(ctr_ptr + 2) + 1)
                                     else:
                                         rem = d_len - common
                                         if rem <= 0:
-                                            tl.store(
-                                                cand_fired_ptr + c_off,
-                                                tl.full((), 1, dtype=tl.int32),
-                                            )
+                                            tl.store(fired_ptr + c, tl.full((), 1, dtype=tl.int32))
                                         else:
                                             prop_len = tl.where(rem < width, rem, width)
                                             if (common + prop_len) >= d_len:
-                                                tl.store(
-                                                    cand_fired_ptr + c_off,
-                                                    tl.full((), 1, dtype=tl.int32),
-                                                )
+                                                tl.store(fired_ptr + c, tl.full((), 1, dtype=tl.int32))
                                             out_row_ptr = result_ptr + batch_idx * result_stride0
                                             j = tl.zeros((), dtype=tl.int32)
                                             while j < prop_len:
@@ -257,28 +228,16 @@ if TRITON_AVAILABLE:
                                                 )
                                                 j += 1
 
-                                            tl.store(slot_last_offer_len_ptr + slot, seq_len)
-                                            tl.store(
-                                                slot_has_pending_ptr + slot,
-                                                tl.full((), 1, dtype=tl.int32),
-                                            )
-                                            tl.store(slot_pending_seq_len_ptr + slot, seq_len)
-                                            tl.store(slot_pending_cand_idx_ptr + slot, c)
-                                            tl.store(slot_pending_len_ptr + slot, prop_len)
+                                            tl.store(st_ptr + 1, seq_len)
+                                            tl.store(st_ptr + 2, tl.full((), 1, dtype=tl.int32))
+                                            tl.store(st_ptr + 3, seq_len)
+                                            tl.store(st_ptr + 4, c)
+                                            tl.store(st_ptr + 5, prop_len)
 
-                                            tl.store(
-                                                slot_counters_ptr + ctr_base + 0,
-                                                tl.load(slot_counters_ptr + ctr_base + 0) + 1,
-                                            )
-                                            tl.store(
-                                                slot_counters_ptr + ctr_base + 1,
-                                                tl.load(slot_counters_ptr + ctr_base + 1) + prop_len,
-                                            )
+                                            tl.store(ctr_ptr + 0, tl.load(ctr_ptr + 0) + 1)
+                                            tl.store(ctr_ptr + 1, tl.load(ctr_ptr + 1) + prop_len)
                                             if c > 0:
-                                                tl.store(
-                                                    slot_counters_ptr + ctr_base + 4,
-                                                    tl.load(slot_counters_ptr + ctr_base + 4) + 1,
-                                                )
+                                                tl.store(ctr_ptr + 4, tl.load(ctr_ptr + 4) + 1)
                                             proposed_found = tl.full((), 1, dtype=tl.int32)
                     c += 1
 
@@ -307,11 +266,15 @@ class V2GPUOverlayEngine:
             (RING_DEPTH, 3, max_slots), dtype=torch.int32, device=device
         )
 
-        # Pre-allocated per-slot pinned upload staging buffers (zero-sync async upload).
+        # Pre-allocated per-slot pinned upload staging buffers (packed contiguous H2D).
         self._cand_meta_cpu = torch.zeros(
-            (max_slots, 8, MAX_CANDS), dtype=torch.int32, pin_memory=True
+            (max_slots, CAND_META_ROWS, MAX_CANDS), dtype=torch.int32, pin_memory=True
         )
         self._cand_meta_np = self._cand_meta_cpu.numpy()
+        self._slot_state_cpu = torch.zeros(
+            (max_slots, SLOT_STATE_WORDS), dtype=torch.int32, pin_memory=True
+        )
+        self._slot_state_np = self._slot_state_cpu.numpy()
         self._bound_cpu = torch.zeros(
             (max_slots, MAX_BOUND_POOL), dtype=torch.int32, pin_memory=True
         )
@@ -325,36 +288,14 @@ class V2GPUOverlayEngine:
         )
         self._pend_tok_np = self._pend_tok_cpu.numpy()
 
-        # Per-slot immutable-per-registration metadata on GPU.
+        # Packed per-slot GPU state tables (minimal H2D copies & kernel arguments).
         z = lambda shape: torch.zeros(shape, dtype=torch.int32, device=device)
-        self.slot_num_cands = z((max_slots,))
-        self.cand_prompt_len = z((max_slots, MAX_CANDS))
-        self.cand_bound_off = z((max_slots, MAX_CANDS))
-        self.cand_bound_len = z((max_slots, MAX_CANDS))
-        self.cand_draft_off = z((max_slots, MAX_CANDS))
-        self.cand_draft_len = z((max_slots, MAX_CANDS))
+        self._cand_meta_gpu = z((max_slots, CAND_META_ROWS, MAX_CANDS))
+        self._slot_state_gpu = z((max_slots, SLOT_STATE_WORDS))
         self.bound_pool = z((max_slots, MAX_BOUND_POOL))
         self.draft_pool = z((max_slots, MAX_DRAFT_POOL))
-
-        # Mutable per-slot GPU state.
-        self.cand_fired = z((max_slots, MAX_CANDS))
-        self.cand_scan_len = z((max_slots, MAX_CANDS))
-        self.cand_last_bound = torch.full(
-            (max_slots, MAX_CANDS), -1, dtype=torch.int32, device=device
-        )
-        self.slot_last_offer_len = torch.full(
-            (max_slots,), -1, dtype=torch.int32, device=device
-        )
-        self.slot_has_pending = z((max_slots,))
-        self.slot_pending_seq_len = z((max_slots,))
-        self.slot_pending_cand_idx = z((max_slots,))
-        self.slot_pending_len = z((max_slots,))
         self.slot_pending_tokens = z((max_slots, MAX_K))
-
-        # Verification log & incremental counters.
-        self.slot_step_count = z((max_slots,))
         self.slot_step_log = z((max_slots, MAX_LOG_STEPS, 3))
-        self.slot_counters = z((max_slots, NUM_COUNTERS))
 
     def has_slot(self, request_id: str) -> bool:
         return request_id in self._req_to_slot
@@ -403,26 +344,10 @@ class V2GPUOverlayEngine:
                 meta[6, idx] = int(scan.scanned_length)
                 meta[7, idx] = int(scan.last_boundary_abs)
 
-        meta_cpu = self._cand_meta_cpu[slot]
-        self.cand_prompt_len[slot, :num_cands].copy_(meta_cpu[0, :num_cands], non_blocking=True)
-        self.cand_bound_off[slot, :num_cands].copy_(meta_cpu[1, :num_cands], non_blocking=True)
-        self.cand_bound_len[slot, :num_cands].copy_(meta_cpu[2, :num_cands], non_blocking=True)
-        self.cand_draft_off[slot, :num_cands].copy_(meta_cpu[3, :num_cands], non_blocking=True)
-        self.cand_draft_len[slot, :num_cands].copy_(meta_cpu[4, :num_cands], non_blocking=True)
-        self.cand_fired[slot, :num_cands].copy_(meta_cpu[5, :num_cands], non_blocking=True)
-        self.cand_scan_len[slot, :num_cands].copy_(meta_cpu[6, :num_cands], non_blocking=True)
-        self.cand_last_bound[slot, :num_cands].copy_(meta_cpu[7, :num_cands], non_blocking=True)
-        if b_cursor > 0:
-            self.bound_pool[slot, :b_cursor].copy_(
-                self._bound_cpu[slot, :b_cursor], non_blocking=True
-            )
-        if d_cursor > 0:
-            self.draft_pool[slot, :d_cursor].copy_(
-                self._draft_cpu[slot, :d_cursor], non_blocking=True
-            )
-
-        self.slot_num_cands[slot].fill_(num_cands)
-        self.slot_last_offer_len[slot].fill_(
+        st_np = self._slot_state_np[slot]
+        st_np[:] = 0
+        st_np[0] = num_cands
+        st_np[1] = (
             -1
             if state.last_offer_sequence_length is None
             else int(state.last_offer_sequence_length)
@@ -436,20 +361,29 @@ class V2GPUOverlayEngine:
                 tuple(pend.candidate_ids),
                 tuple(pend.sources),
             )
-            self.slot_has_pending[slot].fill_(1)
-            self.slot_pending_seq_len[slot].fill_(int(pend.sequence_length))
-            self.slot_pending_cand_idx[slot].fill_(-1)
-            self.slot_pending_len[slot].fill_(plen)
+            st_np[2] = 1
+            st_np[3] = int(pend.sequence_length)
+            st_np[4] = -1
+            st_np[5] = plen
             self._pend_tok_np[slot, :plen] = pend.token_ids[:plen]
             self.slot_pending_tokens[slot, :plen].copy_(
                 self._pend_tok_cpu[slot, :plen], non_blocking=True
             )
         else:
             self._initial_pending_meta.pop(slot, None)
-            self.slot_has_pending[slot].fill_(0)
 
-        self.slot_step_count[slot].fill_(0)
-        self.slot_counters[slot].zero_()
+        # Single contiguous H2D copy for all 8 candidate metadata arrays and all 15 slot words.
+        self._cand_meta_gpu[slot].copy_(self._cand_meta_cpu[slot], non_blocking=True)
+        self._slot_state_gpu[slot].copy_(self._slot_state_cpu[slot], non_blocking=True)
+        if b_cursor > 0:
+            self.bound_pool[slot, :b_cursor].copy_(
+                self._bound_cpu[slot, :b_cursor], non_blocking=True
+            )
+        if d_cursor > 0:
+            self.draft_pool[slot, :d_cursor].copy_(
+                self._draft_cpu[slot, :d_cursor], non_blocking=True
+            )
+
         self._slot_num_cands_cpu[slot] = num_cands
         self._slot_dirty.discard(slot)
 
@@ -479,35 +413,22 @@ class V2GPUOverlayEngine:
         if not dirty:
             return
 
-        # Batch scalar state, counters, pending tokens, and per-candidate arrays into one D2H sync.
+        # Batch packed slot state, pending tokens, and mutable candidate arrays into one D2H sync.
         parts = [
-            self.slot_step_count[slot : slot + 1],
-            self.slot_last_offer_len[slot : slot + 1],
-            self.slot_has_pending[slot : slot + 1],
-            self.slot_pending_seq_len[slot : slot + 1],
-            self.slot_pending_cand_idx[slot : slot + 1],
-            self.slot_pending_len[slot : slot + 1],
-            self.slot_counters[slot],
+            self._slot_state_gpu[slot],
             self.slot_pending_tokens[slot],
         ]
         if num_cands > 0:
-            parts.extend(
-                (
-                    self.cand_fired[slot, :num_cands],
-                    self.cand_scan_len[slot, :num_cands],
-                    self.cand_last_bound[slot, :num_cands],
-                )
-            )
+            parts.append(self._cand_meta_gpu[slot, 5:8, :num_cands].reshape(-1))
         packed = torch.cat(parts, dim=0).tolist()
-        step_count = int(packed[0])
         last_offer = int(packed[1])
         has_pending = int(packed[2])
         p_seq = int(packed[3])
         p_cand = int(packed[4])
         p_len = int(packed[5])
-        cursor = 6
-        counters = packed[cursor : cursor + NUM_COUNTERS]
-        cursor += NUM_COUNTERS
+        step_count = int(packed[6])
+        counters = packed[7 : 7 + NUM_COUNTERS]
+        cursor = SLOT_STATE_WORDS
         pend_all = packed[cursor : cursor + MAX_K]
         cursor += MAX_K
         if num_cands > 0:
@@ -527,10 +448,9 @@ class V2GPUOverlayEngine:
             self.slot_step_log[slot, :step_count].tolist() if step_count > 0 else []
         )
 
-        # Reset delta accumulators on GPU so repeated status() calls never double-count.
+        # Reset delta accumulators (step_count + counters) on GPU so repeated status() calls never double-count.
         if not release:
-            self.slot_step_count[slot].fill_(0)
-            self.slot_counters[slot].zero_()
+            self._slot_state_gpu[slot, 6:].zero_()
 
         store.apply_external_sync(
             request_id,
@@ -607,26 +527,12 @@ class V2GPUOverlayEngine:
                 total_len_buf,
                 result,
                 result.stride(0),
-                self.slot_num_cands,
-                self.cand_prompt_len,
-                self.cand_bound_off,
-                self.cand_bound_len,
-                self.cand_draft_off,
-                self.cand_draft_len,
+                self._cand_meta_gpu,
                 self.bound_pool,
                 self.draft_pool,
-                self.cand_fired,
-                self.cand_scan_len,
-                self.cand_last_bound,
-                self.slot_last_offer_len,
-                self.slot_has_pending,
-                self.slot_pending_seq_len,
-                self.slot_pending_cand_idx,
-                self.slot_pending_len,
+                self._slot_state_gpu,
                 self.slot_pending_tokens,
-                self.slot_step_count,
                 self.slot_step_log,
-                self.slot_counters,
                 width,
                 store.inject_window,
                 MAX_CANDS_C=MAX_CANDS,
@@ -634,7 +540,7 @@ class V2GPUOverlayEngine:
                 MAX_DRAFT_POOL_C=MAX_DRAFT_POOL,
                 MAX_K_C=MAX_K,
                 MAX_LOG_STEPS_C=MAX_LOG_STEPS,
-                NUM_COUNTERS_C=NUM_COUNTERS,
+                SLOT_STATE_WORDS_C=SLOT_STATE_WORDS,
                 num_warps=1,
             )
 

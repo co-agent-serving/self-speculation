@@ -1486,6 +1486,10 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(
             receipt.details["bundle"]["candidates"][0]["fork"]["exact_token_ids"]
         )
+        self.assertGreater(
+            receipt.details["bundle"]["candidates"][0]["fork"]["prefill_wait_ms"],
+            5.0,
+        )
 
         # Append exact generated CoT token IDs (arbitrary IDs that would drift if re-tokenized from text).
         cot_ids = [9901, 9902, 9903]

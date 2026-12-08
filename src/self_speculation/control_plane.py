@@ -758,6 +758,7 @@ class SnapshotForkRunner:
         if not isinstance(options, Mapping):
             raise ValueError("options must be an object")
 
+        prefill_wait_ms = 0.0
         if not context and (
             request_id not in self._request_cache
             or request_id not in self._prefill_ready
@@ -767,7 +768,10 @@ class SnapshotForkRunner:
             if isinstance(raw_wait_ms, (int, float)) and not isinstance(raw_wait_ms, bool) and raw_wait_ms > 0:
                 wait_s = max(wait_s, min(2.0, float(raw_wait_ms) / 1000.0))
             if wait_s > 0:
+                wait_t0 = time.perf_counter()
                 await self._wait_for_prewarmed_context(request_id, wait_s)
+                prefill_wait_ms = (time.perf_counter() - wait_t0) * 1000
+        build_started_at = time.perf_counter()
         actor_request = self._resolve_actor_request(request_id, payload, context)
         snapshot = StreamSnapshot(
             generated_text=str(snapshot_payload.get("generated_text") or ""),
@@ -1106,7 +1110,8 @@ class SnapshotForkRunner:
                     else {}
                 ),
                 "fork": {
-                    "build_ms": (fork_built_at - fork_started_at) * 1000,
+                    "prefill_wait_ms": prefill_wait_ms,
+                    "build_ms": (fork_built_at - build_started_at) * 1000,
                     "decode_ms": (fork_completed_at - fork_built_at) * 1000,
                     "total_ms": (fork_completed_at - fork_started_at) * 1000,
                     "first_chunk_ms": first_chunk_ms,
