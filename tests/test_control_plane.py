@@ -1171,12 +1171,95 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([(c.name, c.arguments) for c in draft2.tool_calls], [("read", {"path": "a.txt"})])
         self.assertEqual(draft2.metadata["fork"]["logprobs"]["token_count"], 3)
 
-        # 3. Trailing-exit check honors arbitrary profile close_text (not just </tool_call>).
+        # 3. Trailing-exit check honors arbitrary profile close_text and inner multi-call prefixes.
         from self_speculation.control_plane import _trailing_exited_tool_calls
 
         self.assertFalse(_trailing_exited_tool_calls("</call>\n<call>", "<call>", "</call>"))
         self.assertFalse(_trailing_exited_tool_calls("</cal", "<call>", "</call>"))
         self.assertTrue(_trailing_exited_tool_calls("</call>\nNow explaining", "<call>", "</call>"))
+        self.assertFalse(
+            _trailing_exited_tool_calls(
+                '\n<｜DSML｜invoke name="read">',
+                "<｜DSML｜tool_calls>",
+                "</｜DSML｜tool_calls>",
+                '<｜DSML｜invoke name="',
+            )
+        )
+        self.assertTrue(
+            _trailing_exited_tool_calls(
+                "\n</｜DSML｜tool_calls>\nSummary text",
+                "<｜DSML｜tool_calls>",
+                "</｜DSML｜tool_calls>",
+                '<｜DSML｜invoke name="',
+            )
+        )
+
+    async def test_max_calls_two_preserves_special_tokens_and_handles_mtp_boundary_chunks(self) -> None:
+        chunks_yielded = 0
+
+        class MultiChunkXmlEngine(ForkEngine):
+            name = "custom-engine"
+            capabilities = EngineCapabilities(
+                prompt=True,
+                chat=True,
+                token_ids=True,
+                logprobs=True,
+                prefix_cache=True,
+                cache_read_reporting=True,
+                stop_str_in_output=True,
+            )
+
+            async def stream(self, request):
+                nonlocal chunks_yielded
+                self.requests.append(request)
+                chunks_yielded = 0
+                seq = [
+                    StreamChunk(
+                        text='<function=read><parameter=path>a.txt</parameter>',
+                        token_ids=(1, 2, 3),
+                        usage={"prompt_tokens": 35, "cache_read_tokens": 16},
+                    ),
+                    # Single MTP chunk spans end of call 1 and <tool_call> opening of call 2.
+                    StreamChunk(
+                        text='</function>\n</tool_call>\n<tool_call>',
+                        token_ids=(4, 5, 6),
+                    ),
+                    StreamChunk(
+                        text='\n<function=read><parameter=path>b.txt</parameter></function>\n</tool_call>',
+                        token_ids=(7, 8, 9),
+                    ),
+                    StreamChunk(
+                        text='\n<tool_call>\n<function=read><parameter=path>c.txt</parameter></function>',
+                        token_ids=(10, 11, 12),
+                    ),
+                ]
+                for item in seq:
+                    chunks_yielded += 1
+                    yield item
+
+        engine = MultiChunkXmlEngine()
+        runner = SnapshotForkRunner(engine, encode, max_draft_tokens=64, cache_policy="prefer")
+        draft = await runner.run(
+            {
+                **fork_payload(),
+                "options": {
+                    **fork_payload()["options"],
+                    "actor_profile": "qwen4_xml",
+                    "decoder": "auto",
+                    "draft_format": "auto",
+                    "max_draft_tokens": 64,
+                    "max_calls": 2,
+                },
+            }
+        )
+        req = engine.requests[0]
+        self.assertEqual(req.stop, ())
+        self.assertIs(req.extra.get("skip_special_tokens"), False)
+        self.assertEqual(chunks_yielded, 3)
+        self.assertEqual(
+            [(c.name, c.arguments) for c in draft.tool_calls],
+            [("read", {"path": "a.txt"}), ("read", {"path": "b.txt"})],
+        )
 
     async def test_prewarmed_actor_context_enables_empty_first_fork_and_capability(self) -> None:
         plane, _, engine = self.fixture()

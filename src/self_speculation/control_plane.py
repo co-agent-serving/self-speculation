@@ -893,6 +893,11 @@ class SnapshotForkRunner:
             else tool_call_syntax(continuation.tool_format).close
         )
         if (
+            (close_text or continuation.boundary)
+            and self.engine.capabilities.stop_str_in_output
+        ):
+            extra.setdefault("skip_special_tokens", False)
+        if (
             max_calls == 1
             and not stop_sequences
             and close_text
@@ -900,7 +905,6 @@ class SnapshotForkRunner:
         ):
             stop_sequences = (close_text,)
             extra.setdefault("include_stop_str_in_output", True)
-            extra.setdefault("skip_special_tokens", False)
         used_exact_token_ids = False
         if actor_prompt_ids is not None:
             gen_ids = list(self._actor_generated_token_ids.get(request_id) or ())
@@ -978,6 +982,12 @@ class SnapshotForkRunner:
             ),
             self.max_draft_tokens,
         )
+        inner_prefix = (
+            continuation.decoder_prefix[len(continuation.boundary) :].lstrip()
+            if continuation.boundary
+            and continuation.decoder_prefix.startswith(continuation.boundary)
+            else ""
+        )
         iterator = self.engine.stream(fork_request).__aiter__()
         decoded: list[ToolCall] = []
         first_chunk_ms: float | None = None
@@ -1011,7 +1021,15 @@ class SnapshotForkRunner:
                 if newly_decoded:
                     decoded.extend(newly_decoded)
                     decoded_logprob_count = len(logprob_tokens)
-                    trailing_after_call = ""
+                    last_raw = newly_decoded[-1].raw or ""
+                    buf = getattr(decoder, "buffer", "")
+                    if last_raw and buf:
+                        end_pos = buf.rfind(last_raw)
+                        trailing_after_call = (
+                            buf[end_pos + len(last_raw) :] if end_pos >= 0 else ""
+                        )
+                    else:
+                        trailing_after_call = ""
                     trailing_tokens = 0
                 elif decoded:
                     trailing_after_call += chunk.text
@@ -1035,7 +1053,10 @@ class SnapshotForkRunner:
                         reached_max_calls
                         or decoded_tokens >= effective_max_draft_tokens
                         or _trailing_exited_tool_calls(
-                            trailing_after_call, continuation.boundary, close_text
+                            trailing_after_call,
+                            continuation.boundary,
+                            close_text,
+                            inner_prefix,
                         )
                     ):
                         stopped_early = True
@@ -1191,7 +1212,10 @@ def _find_subsequence(haystack: Sequence[int], needle: Sequence[int]) -> int:
 
 
 def _trailing_exited_tool_calls(
-    trailing: str, boundary: str, close_text: str | None = None
+    trailing: str,
+    boundary: str,
+    close_text: str | None = None,
+    inner_prefix: str | None = None,
 ) -> bool:
     """True when text after a completed call leaves a tagged tool-call envelope."""
     if not trailing or not (boundary.startswith("<") and ">" in boundary):
@@ -1200,12 +1224,17 @@ def _trailing_exited_tool_calls(
     if not rest:
         return False
     closing = close_text or ("</tool_call>" if boundary == "<tool_call>" else "")
+    closed = False
     if closing:
         if rest.startswith(closing):
+            closed = True
             rest = rest[len(closing) :].lstrip()
             if not rest:
                 return False
         elif closing.startswith(rest):
+            return False
+    if not closed and inner_prefix:
+        if rest.startswith(inner_prefix) or inner_prefix.startswith(rest):
             return False
     return not (rest.startswith(boundary) or boundary.startswith(rest))
 
