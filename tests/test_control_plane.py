@@ -1261,6 +1261,46 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
             [("read", {"path": "a.txt"}), ("read", {"path": "b.txt"})],
         )
 
+    async def test_multi_call_fork_emits_per_call_logprobs(self) -> None:
+        class MultiCallLogprobEngine(ForkEngine):
+            async def stream(self, request):
+                self.requests.append(request)
+                yield StreamChunk(
+                    text='<function=read><parameter=path>a.txt</parameter></function>\n</tool_call>\n<tool_call>\n<function=edit><parameter=path>b.txt</parameter></function>\n</tool_call>',
+                    token_ids=(1, 2, 3, 4, 5, 6),
+                    logprobs=(
+                        TokenLogprob(token="<function=", logprob=-0.01),
+                        TokenLogprob(token="read", logprob=-0.02),
+                        TokenLogprob(token="><parameter=path>a.txt</parameter></function>\n</tool_call>\n", logprob=-0.03),
+                        TokenLogprob(token="<tool_call>\n<function=", logprob=-0.2),
+                        TokenLogprob(token="edit", logprob=-0.9),
+                        TokenLogprob(token="><parameter=path>b.txt</parameter></function>\n</tool_call>", logprob=-0.8),
+                    ),
+                    usage={"prompt_tokens": 35, "cache_read_tokens": 16},
+                )
+
+        runner = SnapshotForkRunner(MultiCallLogprobEngine(), encode, max_draft_tokens=64, cache_policy="prefer")
+        draft = await runner.run(
+            {
+                **fork_payload(),
+                "options": {
+                    **fork_payload()["options"],
+                    "actor_profile": "qwen4_xml",
+                    "decoder": "auto",
+                    "draft_format": "auto",
+                    "max_draft_tokens": 64,
+                    "max_calls": 2,
+                    "require_logprobs": True,
+                },
+            }
+        )
+        lp = draft.metadata["fork"]["logprobs"]
+        self.assertIn("per_call", lp)
+        self.assertEqual(len(lp["per_call"]), 2)
+        self.assertAlmostEqual(lp["per_call"][0]["tool_name"]["minimum"], -0.02)
+        self.assertAlmostEqual(lp["per_call"][1]["tool_name"]["minimum"], -0.9)
+        self.assertGreater(lp["per_call"][0]["mean"], lp["per_call"][1]["mean"])
+
     async def test_prewarmed_actor_context_enables_empty_first_fork_and_capability(self) -> None:
         plane, _, engine = self.fixture()
         self.assertTrue(
@@ -1674,6 +1714,140 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         req = engine.requests[0]
         expected_suffix = list(encode("\n</think>\n\n<tool_call>\n{\"name\":\""))
         self.assertEqual(req.extra["prompt_token_ids"], [*prompt_ids, *expected_suffix])
+
+    async def test_multi_call_fork_returns_completed_call1_when_actor_enters_tool_call_or_closes(self) -> None:
+        feedback = RecordingBundleFeedback()
+        chunks_yielded = 0
+        plane_ref: list[SelfSpeculationControlPlane] = []
+        mode = "boundary"
+        req_id = "actor-live-1"
+
+        class LiveBoundaryEngine:
+            name = "live-boundary"
+            capabilities = EngineCapabilities(
+                prompt=True,
+                logprobs=True,
+                prefix_cache=True,
+                stop_str_in_output=True,
+                max_context_tokens=1024,
+            )
+
+            async def prompt_token_count(self, request: InferenceRequest) -> int:
+                return 10
+
+            async def stream(self, request: InferenceRequest) -> AsyncIterator[StreamChunk]:
+                nonlocal chunks_yielded
+                chunks_yielded += 1
+                if mode == "closed_before_call":
+                    plane_ref[0].fork_runner.evict_cached_base(req_id)
+                    yield StreamChunk(
+                        text='read", "arguments": {"path": "a',
+                        token_ids=(1, 2),
+                        logprobs=(TokenLogprob("read", -0.02), TokenLogprob('", "arguments": {"path": "a', -0.02)),
+                    )
+                    chunks_yielded += 1
+                    yield StreamChunk(
+                        text='.txt"}}\n</tool_call>',
+                        token_ids=(3,),
+                        logprobs=(TokenLogprob('.txt"}}\n</tool_call>', -0.02),),
+                    )
+                    return
+                # Chunk 1 finishes Call #1 cleanly.
+                yield StreamChunk(
+                    text='read", "arguments": {"path": "a.txt"}}\n</tool_call>',
+                    token_ids=(1, 2, 3),
+                    logprobs=(
+                        TokenLogprob("read", -0.02),
+                        TokenLogprob('", "arguments": {"path": "a.txt"}}', -0.02),
+                        TokenLogprob("\n</tool_call>", -0.01),
+                    ),
+                )
+                # Actor now enters <tool_call> while fork starts Call #2.
+                if mode == "boundary":
+                    plane_ref[0].append_actor_generated_token_ids(
+                        req_id, encode("</think>\n<tool_call>")
+                    )
+                else:
+                    plane_ref[0].fork_runner.evict_cached_base(req_id)
+                chunks_yielded += 1
+                yield StreamChunk(
+                    text='\n<tool_call>\n{"name": "bash", "arguments": {"command": "echo hi"}}\n</tool_call>',
+                    token_ids=(4, 5, 6),
+                    logprobs=(
+                        TokenLogprob("\n<tool_call>", -0.5),
+                        TokenLogprob("bash", -0.5),
+                        TokenLogprob("echo hi", -0.5),
+                    ),
+                )
+                chunks_yielded += 1
+                yield StreamChunk(text="", token_ids=(), finish_reason="stop")
+
+        runner = SnapshotForkRunner(
+            LiveBoundaryEngine(),
+            encode,
+            max_draft_tokens=64,
+            cache_policy="off",
+        )
+        plane = SelfSpeculationControlPlane(
+            feedback,
+            CandidateBundleBuilder(encode, max_draft_tokens=64),
+            fork_runner=runner,
+        )
+        plane_ref.append(plane)
+
+        def register_live(rid: str) -> dict:
+            nonlocal req_id
+            req_id = rid
+            plane.register_actor_context(
+                rid,
+                {"model": "tiny", "messages": [{"role": "user", "content": "hi"}]},
+                wait_for_prefill=True,
+            )
+            plane.register_actor_token_ids(
+                rid,
+                list(encode("user\n<think>\n")),
+                prompt_text="user\n<think>\n",
+            )
+            return {
+                "request_id": rid,
+                "context": {},
+                "snapshot": {
+                    "generated_text": "",
+                    "content": "",
+                    "reasoning": "",
+                    "chunk_count": 0,
+                    "output_chunk_count": 0,
+                    "attempt": 1,
+                },
+                "options": {
+                    **fork_payload()["options"],
+                    "actor_profile": "tagged_json",
+                    "max_calls": 2,
+                },
+            }
+
+        # Case 1: Actor enters <tool_call> after Call #1 -> returns [Call #1] immediately without Call #2.
+        mode = "boundary"
+        chunks_yielded = 0
+        receipt = await plane.fork(register_live("actor-live-1"))
+        calls = receipt.details["bundle"]["candidates"][0]["tool_calls"]
+        self.assertEqual([c["name"] for c in calls], ["read"])
+        self.assertEqual(chunks_yielded, 2)
+
+        # Case 2: Actor request closes after Call #1 -> returns [Call #1] cleanly.
+        mode = "closed_after_call1"
+        chunks_yielded = 0
+        receipt2 = await plane.fork(register_live("actor-live-2"))
+        calls2 = receipt2.details["bundle"]["candidates"][0]["tool_calls"]
+        self.assertEqual([c["name"] for c in calls2], ["read"])
+        self.assertEqual(chunks_yielded, 2)
+
+        # Case 3: Actor request closes before any call is decoded -> raises ControlRequestClosedError immediately.
+        mode = "closed_before_call"
+        chunks_yielded = 0
+        with self.assertRaises(ControlRequestClosedError):
+            await plane.fork(register_live("actor-live-3"))
+        self.assertEqual(chunks_yielded, 1)
 
 
 def candidate_payload():

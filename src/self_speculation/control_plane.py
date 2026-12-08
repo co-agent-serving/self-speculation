@@ -124,6 +124,78 @@ def _tool_name_logprobs(
     }
 
 
+def _per_call_logprobs(
+    tokens: tuple[TokenLogprob, ...],
+    calls: tuple[ToolCall, ...],
+) -> tuple[dict[str, Any], ...]:
+    """Decompose generated token logprobs per decoded call for prefix-confidence gating."""
+
+    generated = "".join(token.token for token in tokens)
+    token_bounds: list[tuple[int, int]] = []
+    offset = 0
+    for token in tokens:
+        end = offset + len(token.token)
+        token_bounds.append((offset, end))
+        offset = end
+
+    per_call: list[dict[str, Any]] = []
+    cursor = 0
+    for index, call in enumerate(calls):
+        span_start = cursor
+        span_end: int | None = None
+        if call.raw:
+            raw_pos = generated.find(call.raw, cursor)
+            if raw_pos >= 0:
+                span_start = raw_pos
+                span_end = raw_pos + len(call.raw)
+            else:
+                name_in_raw = call.raw.find(call.name)
+                if name_in_raw >= 0:
+                    tail = call.raw[name_in_raw:]
+                    tail_pos = generated.find(tail, cursor)
+                    if tail_pos >= 0:
+                        span_start = cursor
+                        span_end = tail_pos + len(tail)
+        if span_end is None:
+            name_pos = generated.find(call.name, cursor)
+            if name_pos >= 0:
+                span_start = cursor if index == 0 else name_pos
+                next_call = calls[index + 1] if index + 1 < len(calls) else None
+                next_start = -1
+                if next_call is not None:
+                    if next_call.raw:
+                        next_start = generated.find(next_call.raw, name_pos + len(call.name))
+                    if next_start < 0:
+                        next_start = generated.find(next_call.name, name_pos + len(call.name))
+                span_end = next_start if next_start >= 0 else len(generated)
+            else:
+                span_end = len(generated) if index + 1 == len(calls) else cursor
+
+        call_tokens = tuple(
+            token
+            for token, (left, right) in zip(tokens, token_bounds)
+            if left < span_end and right > span_start
+        )
+        values = [
+            token.logprob
+            for token in call_tokens
+            if token.logprob is not None and math.isfinite(token.logprob)
+        ]
+        if values:
+            per_call.append(
+                {
+                    "token_count": len(values),
+                    "mean": sum(values) / len(values),
+                    "minimum": min(values),
+                    "tool_name": _tool_name_logprobs(call_tokens, (call,)),
+                }
+            )
+        else:
+            per_call.append({"token_count": 0})
+        cursor = max(cursor, span_end)
+    return tuple(per_call)
+
+
 def _action_identity(
     value: Any, *, candidate_id: str
 ) -> dict[str, Any] | None:
@@ -906,9 +978,12 @@ class SnapshotForkRunner:
             stop_sequences = (close_text,)
             extra.setdefault("include_stop_str_in_output", True)
         used_exact_token_ids = False
+        close_ids: tuple[int, ...] = ()
+        boundary_ids: tuple[int, ...] = ()
+        last_checked_actor_gen_len = 0
         if actor_prompt_ids is not None:
             gen_ids = list(self._actor_generated_token_ids.get(request_id) or ())
-            close_ids: tuple[int, ...] = ()
+            last_checked_actor_gen_len = len(gen_ids)
             if continuation.reasoning_format is not None:
                 envelope = next(
                     (
@@ -1003,6 +1078,38 @@ class SnapshotForkRunner:
         reported_prompt_tokens: int | None = None
         try:
             async for chunk in iterator:
+                if used_exact_token_ids:
+                    live_gen_ids = self._actor_generated_token_ids.get(request_id)
+                    if live_gen_ids is None:
+                        if decoded:
+                            stopped_early = True
+                            break
+                        raise ControlRequestClosedError(
+                            f"self-speculation request {request_id!r} closed"
+                        )
+                    if (
+                        decoded
+                        and max_calls is not None
+                        and len(decoded) < max_calls
+                        and boundary_ids
+                        and len(live_gen_ids) > last_checked_actor_gen_len
+                    ):
+                        last_checked_actor_gen_len = len(live_gen_ids)
+                        live_close_pos = (
+                            _find_subsequence(live_gen_ids, close_ids)
+                            if close_ids
+                            else -1
+                        )
+                        live_search_start = (
+                            live_close_pos + len(close_ids)
+                            if live_close_pos >= 0
+                            else 0
+                        )
+                        if (not close_ids or live_close_pos >= 0) and _find_subsequence(
+                            live_gen_ids[live_search_start:], boundary_ids
+                        ) >= 0:
+                            stopped_early = True
+                            break
                 if first_chunk_ms is None:
                     first_chunk_ms = (time.perf_counter() - fork_built_at) * 1000
                 output_chunks += int(chunk.has_output)
@@ -1123,12 +1230,18 @@ class SnapshotForkRunner:
             for token in logprob_tokens
             if token.logprob is not None and math.isfinite(token.logprob)
         ]
+        logprob_tuple = tuple(logprob_tokens)
         logprob_observation = (
             {
                 "token_count": len(logprob_values),
                 "mean": sum(logprob_values) / len(logprob_values),
                 "minimum": min(logprob_values),
-                "tool_name": _tool_name_logprobs(tuple(logprob_tokens), calls),
+                "tool_name": _tool_name_logprobs(logprob_tuple, calls),
+                **(
+                    {"per_call": _per_call_logprobs(logprob_tuple, calls)}
+                    if len(calls) > 1
+                    else {}
+                ),
             }
             if logprob_values
             else {"token_count": 0}
