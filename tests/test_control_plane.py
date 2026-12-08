@@ -1014,6 +1014,75 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second.drafts[0].token_ids, first.drafts[0].token_ids)
         self.assertEqual(second.drafts[0].request_id, "actor-request-2")
 
+    async def test_fork_stops_early_after_complete_call_reaches_max_draft_tokens(self) -> None:
+        chunks_yielded = 0
+        closed = False
+
+        class OverrunningEngine:
+            name = "overrun"
+            capabilities = EngineCapabilities(
+                prompt=True, logprobs=True, prefix_cache=True, max_context_tokens=1024
+            )
+
+            async def prompt_token_count(self, request: InferenceRequest) -> int:
+                return 10
+
+            async def stream(self, request: InferenceRequest) -> AsyncIterator[StreamChunk]:
+                nonlocal chunks_yielded, closed
+                try:
+                    chunks_yielded += 1
+                    yield StreamChunk(
+                        text='read", "arguments": {"path": "a.txt"}}\n</tool_call>',
+                        token_ids=(1, 2, 3, 4),
+                        logprobs=(
+                            TokenLogprob("read", -0.03),
+                            TokenLogprob('", "arguments": ', -0.02),
+                            TokenLogprob('{"path": "a.txt"}}', -0.02),
+                            TokenLogprob("\n</tool_call>", -0.01),
+                        ),
+                    )
+                    # Second call fragment pushes decoded_tokens past max_draft_tokens=6.
+                    chunks_yielded += 1
+                    yield StreamChunk(
+                        text='\n<tool_call>\n{"name": "bash", "arguments": {"command": "slow',
+                        token_ids=(5, 6, 7),
+                        logprobs=(
+                            TokenLogprob("\n<tool_call>", -1.5),
+                            TokenLogprob("bash", -1.5),
+                            TokenLogprob("slow", -1.5),
+                        ),
+                    )
+                    chunks_yielded += 1
+                    yield StreamChunk(
+                        text=' trailing tokens"}}</tool_call>',
+                        token_ids=(8, 9, 10),
+                        logprobs=(TokenLogprob("trailing", -1.5),),
+                    )
+                finally:
+                    closed = True
+
+        runner = SnapshotForkRunner(
+            OverrunningEngine(),
+            encode,
+            max_draft_tokens=6,
+            cache_policy="prefer",
+        )
+        draft = await runner.run(
+            {
+                **fork_payload(),
+                "options": {
+                    **fork_payload()["options"],
+                    "max_draft_tokens": 6,
+                },
+            }
+        )
+        self.assertTrue(closed)
+        self.assertEqual(chunks_yielded, 2)
+        self.assertEqual([(c.name, c.arguments) for c in draft.tool_calls], [("read", {"path": "a.txt"})])
+        # Trailing uncompleted call logprobs (-1.5) must be excluded from the completed call mean.
+        self.assertEqual(draft.metadata["fork"]["logprobs"]["token_count"], 4)
+        self.assertGreater(draft.metadata["fork"]["logprobs"]["mean"], -0.05)
+
 
 def candidate_payload():
     return {

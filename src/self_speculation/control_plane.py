@@ -719,12 +719,22 @@ class SnapshotForkRunner:
             decoder_name,
             initial_text=continuation.decoder_prefix,
         )
+        effective_max_draft_tokens = min(
+            _positive_integer(
+                options.get("max_draft_tokens"),
+                field="max_draft_tokens",
+                fallback=self.max_draft_tokens,
+            ),
+            self.max_draft_tokens,
+        )
         iterator = self.engine.stream(fork_request).__aiter__()
         decoded: list[ToolCall] = []
         first_chunk_ms: float | None = None
         output_chunks = 0
         decoded_tokens = 0
         logprob_tokens: list[TokenLogprob] = []
+        decoded_logprob_count = 0
+        stopped_early = False
         cache_read_tokens = 0
         reported_prompt_tokens: int | None = None
         try:
@@ -740,12 +750,28 @@ class SnapshotForkRunner:
                 )
                 if chunk.usage.get("prompt_tokens") is not None:
                     reported_prompt_tokens = int(chunk.usage["prompt_tokens"])
-                decoded.extend(decoder.feed(chunk))
-            decoded.extend(decoder.finish())
+                newly_decoded = decoder.feed(chunk)
+                if newly_decoded:
+                    decoded.extend(newly_decoded)
+                    decoded_logprob_count = len(logprob_tokens)
+                if (
+                    decoded
+                    and decoded_tokens >= effective_max_draft_tokens
+                    and (self.cache_policy != "required" or cache_read_tokens > 0)
+                ):
+                    stopped_early = True
+                    break
+            if not stopped_early:
+                tail_decoded = decoder.finish()
+                if tail_decoded:
+                    decoded.extend(tail_decoded)
+                    decoded_logprob_count = len(logprob_tokens)
         finally:
             close = getattr(iterator, "aclose", None)
             if close is not None:
                 await close()
+        if stopped_early and decoded_logprob_count > 0:
+            logprob_tokens = logprob_tokens[:decoded_logprob_count]
         if not decoded:
             raise ValueError("self-speculation fork produced no complete tool call")
         cache_evidence = verify_fork_cache(
@@ -780,14 +806,7 @@ class SnapshotForkRunner:
             ),
             tokenizer=self.tokenizer,
             boundary_resolver=lambda _: DraftBoundary(text=boundary_text),
-            max_draft_tokens=min(
-                _positive_integer(
-                    options.get("max_draft_tokens"),
-                    field="max_draft_tokens",
-                    fallback=self.max_draft_tokens,
-                ),
-                self.max_draft_tokens,
-            ),
+            max_draft_tokens=effective_max_draft_tokens,
         )
         candidate_id = "self:" + hashlib.sha256(
             json.dumps(
