@@ -1318,7 +1318,7 @@ class SelfSpeculationControlPlane:
         *,
         fork_runner: SnapshotForkRunner | None = None,
         max_closed_requests: int = 4096,
-        max_self_drafts: int = 3,
+        max_self_drafts: int = 2,
     ) -> None:
         if max_closed_requests <= 0:
             raise ValueError("max_closed_requests must be positive")
