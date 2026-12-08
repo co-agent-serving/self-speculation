@@ -137,6 +137,7 @@ class _CandidateDraft:
     candidate_ids: tuple[str, ...] = ()
     sources: tuple[str, ...] = ()
     fired: bool = False
+    diverged: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,14 +181,18 @@ class BoundaryDraftStore:
         *,
         max_draft_tokens: int = 28,
         inject_window: int = 200,
+        resync_anchor_tokens: int = 4,
         boundary_tokenizer: BoundaryTokenizer | None = None,
     ) -> None:
         if max_draft_tokens <= 0:
             raise ValueError("max_draft_tokens must be positive")
         if inject_window < 0:
             raise ValueError("inject_window must be non-negative")
+        if resync_anchor_tokens < 0:
+            raise ValueError("resync_anchor_tokens must be non-negative")
         self.max_draft_tokens = max_draft_tokens
         self.inject_window = inject_window
+        self.resync_anchor_tokens = resync_anchor_tokens
         self.boundary_tokenizer = boundary_tokenizer
         self._lock = threading.RLock()
         self._requests: dict[str, _RequestDraft] = {}
@@ -253,8 +258,12 @@ class BoundaryDraftStore:
                 )
 
             for idx, cand in enumerate(state.candidates):
-                if idx < len(fired) and fired[idx]:
-                    cand.fired = True
+                if idx < len(fired):
+                    state_code = int(fired[idx])
+                    if state_code == 1:
+                        cand.fired = True
+                    elif state_code == 2:
+                        cand.diverged = True
                 if idx < len(scan_lengths) and scan_lengths[idx] > 0:
                     key = (cand.prompt_token_count, cand.boundary_token_ids)
                     prev = state.boundary_scans.get(key)
@@ -409,6 +418,7 @@ class BoundaryDraftStore:
                         and old.boundary_token_ids == candidate.boundary_token_ids
                     ):
                         candidate.fired = old.fired
+                        candidate.diverged = old.diverged
             self._requests[bundle.request_id] = self._request(
                 tuple(candidates),
                 previous=previous,
@@ -491,6 +501,8 @@ class BoundaryDraftStore:
         if state.last_offer_sequence_length == sequence_length:
             return None
         limit = min(max_tokens or self.max_draft_tokens, self.max_draft_tokens)
+        anchor_len = self.resync_anchor_tokens
+        resync_candidates: list[tuple[int, _CandidateDraft, int, int]] = []
         for candidate_index, candidate in enumerate(state.candidates):
             if candidate.fired:
                 continue
@@ -514,6 +526,11 @@ class BoundaryDraftStore:
                 self._stale_drafts += 1
                 continue
 
+            if candidate.diverged:
+                if anchor_len > 0 and generated_body_len >= anchor_len and len(candidate.token_ids) > anchor_len:
+                    resync_candidates.append((candidate_index, candidate, boundary_index, generated_body_len))
+                continue
+
             common = _common_prefix_slice(
                 sequence_token_ids,
                 body_start,
@@ -522,8 +539,13 @@ class BoundaryDraftStore:
                 offset=prompt_offset,
             )
             if common != generated_body_len:
-                candidate.fired = True
                 self._divergent_drafts += 1
+                if anchor_len > 0 and len(candidate.token_ids) > anchor_len:
+                    candidate.diverged = True
+                    if generated_body_len >= anchor_len:
+                        resync_candidates.append((candidate_index, candidate, boundary_index, generated_body_len))
+                else:
+                    candidate.fired = True
                 continue
 
             remaining = candidate.token_ids[common:]
@@ -556,6 +578,56 @@ class BoundaryDraftStore:
                 candidate_count=len(state.candidates),
                 candidate_id=candidate.candidate_id,
             )
+
+        if resync_candidates:
+            anchor = tuple(
+                _slice_ints(
+                    sequence_token_ids,
+                    sequence_length - anchor_len,
+                    sequence_length,
+                    offset=prompt_offset,
+                )
+            )
+            if len(anchor) == anchor_len:
+                last_anchor_tok = anchor[-1]
+                for candidate_index, candidate, boundary_index, generated_body_len in resync_candidates:
+                    draft_tokens = candidate.token_ids
+                    d_len = len(draft_tokens)
+                    match_end = -1
+                    for pos in range(d_len - 1, anchor_len - 1, -1):
+                        if draft_tokens[pos - 1] != last_anchor_tok:
+                            continue
+                        if draft_tokens[pos - anchor_len : pos] == anchor:
+                            match_end = pos
+                            break
+                    if match_end <= 0:
+                        continue
+                    proposed = draft_tokens[match_end : match_end + limit]
+                    if match_end + len(proposed) >= d_len:
+                        candidate.fired = True
+                    state.last_offer_sequence_length = sequence_length
+                    state.pending = _PendingProposal(
+                        token_ids=tuple(proposed),
+                        sequence_length=sequence_length,
+                        candidate_index=candidate_index,
+                        candidate_id=candidate.candidate_id,
+                        candidate_ids=candidate.candidate_ids,
+                        sources=candidate.sources,
+                    )
+                    self._injections += 1
+                    self._proposed_tokens += len(proposed)
+                    if candidate_index > 0:
+                        self._fallback_injections += 1
+                    return DraftProposal(
+                        request_id=request_id,
+                        token_ids=proposed,
+                        skipped_prefix_tokens=match_end,
+                        generated_body_tokens=generated_body_len,
+                        boundary_index=boundary_index,
+                        candidate_index=candidate_index,
+                        candidate_count=len(state.candidates),
+                        candidate_id=candidate.candidate_id,
+                    )
         return None
 
     def offer(

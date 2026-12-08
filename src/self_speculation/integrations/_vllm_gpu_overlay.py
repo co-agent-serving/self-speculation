@@ -62,6 +62,7 @@ if TRITON_AVAILABLE:
         # Runtime scalars
         width: tl.int32,
         inject_window: tl.int32,
+        resync_anchor: tl.int32,
         MAX_CANDS_C: tl.constexpr,
         MAX_BOUND_POOL_C: tl.constexpr,
         MAX_DRAFT_POOL_C: tl.constexpr,
@@ -204,7 +205,12 @@ if TRITON_AVAILABLE:
                                             pfx_ok = tl.zeros((), dtype=tl.int32)
 
                                     if common != gen_body_len:
-                                        tl.store(fired_ptr + c, tl.full((), 1, dtype=tl.int32))
+                                        next_state = tl.where(
+                                            (resync_anchor > 0) & (d_len > resync_anchor),
+                                            2,
+                                            1,
+                                        ).to(tl.int32)
+                                        tl.store(fired_ptr + c, next_state)
                                         tl.store(ctr_ptr + 2, tl.load(ctr_ptr + 2) + 1)
                                     else:
                                         rem = d_len - common
@@ -240,6 +246,82 @@ if TRITON_AVAILABLE:
                                                 tl.store(ctr_ptr + 4, tl.load(ctr_ptr + 4) + 1)
                                             proposed_found = tl.full((), 1, dtype=tl.int32)
                     c += 1
+
+                # 3. Pass 2: suffix-anchored resync on diverged candidates (fired == 2).
+                if (proposed_found == 0) & (resync_anchor > 0):
+                    c = tl.zeros((), dtype=tl.int32)
+                    while (c < num_cands) & (proposed_found == 0):
+                        fired = tl.load(fired_ptr + c)
+                        if fired == 2:
+                            p_len = tl.load(prompt_len_ptr + c)
+                            prompt_start = tl.where(p_len < seq_len, p_len, seq_len)
+                            b_len = tl.load(bound_len_ptr + c)
+                            last_b = tl.load(last_bound_ptr + c)
+                            if (b_len > 0) & (last_b >= prompt_start):
+                                body_start = last_b + b_len
+                                gen_body_len = seq_len - body_start
+                                if gen_body_len > inject_window:
+                                    tl.store(fired_ptr + c, tl.full((), 1, dtype=tl.int32))
+                                    tl.store(ctr_ptr + 3, tl.load(ctr_ptr + 3) + 1)
+                                elif gen_body_len >= resync_anchor:
+                                    d_off = draft_base + tl.load(draft_off_ptr + c)
+                                    d_len = tl.load(draft_len_ptr + c)
+                                    if d_len > resync_anchor:
+                                        last_a = tl.load(tok_row_ptr + seq_len - 1).to(tl.int32)
+                                        pos = d_len - 1
+                                        match_end = tl.full((), -1, dtype=tl.int32)
+                                        while (pos >= resync_anchor) & (match_end < 0):
+                                            if tl.load(draft_pool_ptr + d_off + pos - 1) == last_a:
+                                                ok = tl.full((), 1, dtype=tl.int32)
+                                                k = tl.zeros((), dtype=tl.int32)
+                                                while (k < (resync_anchor - 1)) & (ok != 0):
+                                                    t_val = tl.load(
+                                                        tok_row_ptr + seq_len - resync_anchor + k
+                                                    ).to(tl.int32)
+                                                    d_val = tl.load(
+                                                        draft_pool_ptr
+                                                        + d_off
+                                                        + pos
+                                                        - resync_anchor
+                                                        + k
+                                                    )
+                                                    if t_val != d_val:
+                                                        ok = tl.zeros((), dtype=tl.int32)
+                                                    k += 1
+                                                if ok != 0:
+                                                    match_end = pos
+                                            pos -= 1
+                                        if match_end > 0:
+                                            rem = d_len - match_end
+                                            prop_len = tl.where(rem < width, rem, width)
+                                            if (match_end + prop_len) >= d_len:
+                                                tl.store(fired_ptr + c, tl.full((), 1, dtype=tl.int32))
+                                            out_row_ptr = result_ptr + batch_idx * result_stride0
+                                            j = tl.zeros((), dtype=tl.int32)
+                                            while j < prop_len:
+                                                tok = tl.load(draft_pool_ptr + d_off + match_end + j)
+                                                tl.store(
+                                                    out_row_ptr + j,
+                                                    tok.to(result_ptr.dtype.element_ty),
+                                                )
+                                                tl.store(
+                                                    slot_pending_tokens_ptr + pend_tok_base + j,
+                                                    tok,
+                                                )
+                                                j += 1
+
+                                            tl.store(st_ptr + 1, seq_len)
+                                            tl.store(st_ptr + 2, tl.full((), 1, dtype=tl.int32))
+                                            tl.store(st_ptr + 3, seq_len)
+                                            tl.store(st_ptr + 4, c)
+                                            tl.store(st_ptr + 5, prop_len)
+
+                                            tl.store(ctr_ptr + 0, tl.load(ctr_ptr + 0) + 1)
+                                            tl.store(ctr_ptr + 1, tl.load(ctr_ptr + 1) + prop_len)
+                                            if c > 0:
+                                                tl.store(ctr_ptr + 4, tl.load(ctr_ptr + 4) + 1)
+                                            proposed_found = tl.full((), 1, dtype=tl.int32)
+                        c += 1
 
 
 class V2GPUOverlayEngine:
@@ -332,7 +414,7 @@ class V2GPUOverlayEngine:
             meta[2, idx] = bl
             meta[3, idx] = d_cursor
             meta[4, idx] = dl
-            meta[5, idx] = 1 if cand.fired else 0
+            meta[5, idx] = 1 if cand.fired else (2 if getattr(cand, "diverged", False) else 0)
             b_np[b_cursor : b_cursor + bl] = cand.boundary_token_ids
             d_np[d_cursor : d_cursor + dl] = cand.token_ids
             b_cursor += bl
@@ -535,6 +617,7 @@ class V2GPUOverlayEngine:
                 self.slot_step_log,
                 width,
                 store.inject_window,
+                int(getattr(store, "resync_anchor_tokens", 0)),
                 MAX_CANDS_C=MAX_CANDS,
                 MAX_BOUND_POOL_C=MAX_BOUND_POOL,
                 MAX_DRAFT_POOL_C=MAX_DRAFT_POOL,

@@ -260,6 +260,59 @@ class BoundaryDraftStoreTest(unittest.TestCase):
         self.assertEqual(outcome.accepted_tokens, 5)
         self.assertEqual(len(outcome.steps), 2)
 
+    def test_resyncs_diverged_long_draft_via_suffix_anchor(self) -> None:
+        store = BoundaryDraftStore(max_draft_tokens=3, resync_anchor_tokens=4)
+        register(
+            store,
+            draft(
+                "resync",
+                tokens=(20, 21, 22, 99, 30, 31, 32, 33, 40, 41, 42),
+                boundary=(10,),
+                prompt_tokens=2,
+            ),
+        )
+        # Step 1: strict prefix match -> proposes (20, 21, 22)
+        s1 = store.offer("resync", [90, 91, 10])
+        self.assertEqual(s1.token_ids if s1 else (), (20, 21, 22))
+        # Step 2: model accepts (20, 21, 22) and emits 88 (differs from 99), then 30, 31, 32 (only 3 matching suffix tokens -> no resync yet)
+        s2 = store.offer("resync", [90, 91, 10, 20, 21, 22, 88, 30, 31, 32])
+        self.assertIsNone(s2)
+        self.assertEqual(store.snapshot().divergent_drafts, 1)
+        # Step 3: model emits 33 -> last 4 tokens (30, 31, 32, 33) match draft anchor -> resyncs and proposes (40, 41, 42)!
+        s3 = store.offer("resync", [90, 91, 10, 20, 21, 22, 88, 30, 31, 32, 33])
+        self.assertEqual(s3.token_ids if s3 else (), (40, 41, 42))
+        # Step 4: model accepts (40, 41, 42) -> draft exhausted
+        s4 = store.offer("resync", [90, 91, 10, 20, 21, 22, 88, 30, 31, 32, 33, 40, 41, 42])
+        self.assertIsNone(s4)
+        outcome = store.take_outcome("resync")
+        assert outcome is not None
+        self.assertEqual(outcome.accepted_tokens, 6)
+        self.assertEqual(outcome.proposed_tokens, 6)
+
+    def test_strict_prefix_fallback_has_priority_over_resync(self) -> None:
+        store = BoundaryDraftStore(max_draft_tokens=3, resync_anchor_tokens=4)
+        store.register_bundle(
+            DraftBundle(
+                request_id="prio",
+                drafts=(
+                    draft("prio", tokens=(20, 99, 30, 31, 32, 33, 40), boundary=(10,), prompt_tokens=2),
+                    DraftRequest(
+                        request_id="prio",
+                        token_ids=(20, 88, 30, 31, 32, 33, 55, 56),
+                        boundary=DraftBoundary(token_ids=(10,)),
+                        prompt_token_count=2,
+                        metadata={"candidate_id": "strict-second"},
+                    ),
+                ),
+            )
+        )
+        # Candidate 0 diverges (99 vs 88) even though suffix (30,31,32,33) matches candidate 0;
+        # candidate 1 strictly matches from boundary and must take priority.
+        prop = store.offer("prio", [90, 91, 10, 20, 88, 30, 31, 32, 33])
+        assert prop is not None
+        self.assertEqual(prop.candidate_index, 1)
+        self.assertEqual(prop.token_ids, (55, 56))
+
 
 class BoundaryDraftFeedbackTest(unittest.IsolatedAsyncioTestCase):
     async def test_exposes_store_as_async_feedback(self) -> None:
