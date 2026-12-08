@@ -1036,6 +1036,7 @@ class _ControlState:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     active_forks: set[asyncio.Task[DraftRequest]] = field(default_factory=set)
     superseded_forks: set[asyncio.Task[DraftRequest]] = field(default_factory=set)
+    pending_feedback_tasks: set[asyncio.Task[None]] = field(default_factory=set)
     last_submitted_key: tuple[Any, ...] | None = None
     last_submitted_receipt: DraftReceipt | None = None
     latest_fork_attempt: int = 0
@@ -1190,12 +1191,26 @@ class SelfSpeculationControlPlane:
                 draft.request_id, state, wait_for_active=False
             )
             reg_key = _bundle_registration_key(combined)
+            options = payload.get("options")
+            async_feedback = isinstance(options, Mapping) and bool(
+                options.get("async_feedback", False)
+            )
             if (
                 state.last_submitted_key == reg_key
                 and state.last_submitted_receipt is not None
                 and state.last_submitted_receipt.registered
             ):
                 receipt = state.last_submitted_receipt
+            elif async_feedback:
+                self._schedule_background_feedback(
+                    request_id, state, combined, reg_key, attempt
+                )
+                receipt = DraftReceipt(
+                    request_id=draft.request_id,
+                    registered=False,
+                    draft_token_count=len(draft.token_ids),
+                    details={"d3_async": True},
+                )
             else:
                 try:
                     receipt = await self.feedback.submit(combined)
@@ -1213,12 +1228,54 @@ class SelfSpeculationControlPlane:
                     state.last_submitted_receipt = receipt
             return _receipt_with_bundle_observation(receipt, combined)
 
+    def _schedule_background_feedback(
+        self,
+        request_id: str,
+        state: _ControlState,
+        combined: DraftBundle,
+        reg_key: tuple[Any, ...],
+        attempt: int,
+    ) -> None:
+        for older in tuple(state.pending_feedback_tasks):
+            if not older.done():
+                older.cancel()
+
+        async def _run() -> None:
+            try:
+                if (
+                    state.closed
+                    or self._states.get(request_id) is not state
+                    or attempt < state.latest_fork_attempt
+                    or state.last_submitted_key == reg_key
+                ):
+                    return
+                receipt = await self.feedback.submit(combined)
+                if (
+                    receipt.registered
+                    and not state.closed
+                    and self._states.get(request_id) is state
+                    and attempt >= state.latest_fork_attempt
+                ):
+                    state.last_submitted_key = reg_key
+                    state.last_submitted_receipt = receipt
+            except (asyncio.CancelledError, ControlRequestClosedError):
+                return
+            except Exception as error:
+                if _is_request_not_active_error(error):
+                    return
+                return
+
+        task = asyncio.create_task(_run())
+        state.pending_feedback_tasks.add(task)
+        task.add_done_callback(state.pending_feedback_tasks.discard)
+
     async def clear(
         self, request_id: str
     ) -> DraftVerificationOutcome | None:
         request_id = request_id.strip()
         if not request_id:
             raise ValueError("request_id must not be empty")
+        pending_feedback: tuple[asyncio.Task[None], ...] = ()
         async with self._states_lock:
             state = self._states.pop(request_id, None)
             if state is not None:
@@ -1226,10 +1283,16 @@ class SelfSpeculationControlPlane:
                 for task in tuple(state.active_forks):
                     if not task.done():
                         task.cancel()
+                pending_feedback = tuple(state.pending_feedback_tasks)
+                for fb_task in pending_feedback:
+                    if not fb_task.done():
+                        fb_task.cancel()
             self._closed_requests.pop(request_id, None)
             self._closed_requests[request_id] = None
             while len(self._closed_requests) > self._max_closed_requests:
                 del self._closed_requests[next(iter(self._closed_requests))]
+        if pending_feedback:
+            await asyncio.gather(*pending_feedback, return_exceptions=True)
         if self.fork_runner is not None:
             self.fork_runner.evict_cached_base(request_id)
         if state is not None:

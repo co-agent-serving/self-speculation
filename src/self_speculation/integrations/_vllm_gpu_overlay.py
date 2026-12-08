@@ -291,6 +291,8 @@ class V2GPUOverlayEngine:
         self.max_slots = max_slots
         self._req_to_slot: dict[str, int] = {}
         self._free_slots: list[int] = list(range(max_slots - 1, -1, -1))
+        self._slot_dirty: set[int] = set()
+        self._slot_num_cands_cpu: dict[int, int] = {}
         self._ring_idx = 0
         self._initial_pending_meta: dict[
             int, tuple[int, str | None, tuple[str, ...], tuple[str, ...]]
@@ -448,6 +450,8 @@ class V2GPUOverlayEngine:
 
         self.slot_step_count[slot].fill_(0)
         self.slot_counters[slot].zero_()
+        self._slot_num_cands_cpu[slot] = num_cands
+        self._slot_dirty.discard(slot)
 
     def sync_request_to_store(
         self,
@@ -460,34 +464,65 @@ class V2GPUOverlayEngine:
         slot = self._req_to_slot.get(request_id)
         if slot is None:
             return
+        dirty = slot in self._slot_dirty
+        self._slot_dirty.discard(slot)
         initial_pending_meta = (
             self._initial_pending_meta.pop(slot, None)
             if release
             else self._initial_pending_meta.get(slot)
         )
+        num_cands = self._slot_num_cands_cpu.get(slot, 0)
         if release:
             self._req_to_slot.pop(request_id, None)
+            self._slot_num_cands_cpu.pop(slot, None)
             self._free_slots.append(slot)
+        if not dirty:
+            return
 
-        num_cands = int(self.slot_num_cands[slot].item())
-        step_count = int(self.slot_step_count[slot].item())
-        counters = self.slot_counters[slot].tolist()
-        fired = self.cand_fired[slot, :num_cands].tolist() if num_cands > 0 else []
-        scan_len = (
-            self.cand_scan_len[slot, :num_cands].tolist() if num_cands > 0 else []
+        # Batch scalar state, counters, pending tokens, and per-candidate arrays into one D2H sync.
+        parts = [
+            self.slot_step_count[slot : slot + 1],
+            self.slot_last_offer_len[slot : slot + 1],
+            self.slot_has_pending[slot : slot + 1],
+            self.slot_pending_seq_len[slot : slot + 1],
+            self.slot_pending_cand_idx[slot : slot + 1],
+            self.slot_pending_len[slot : slot + 1],
+            self.slot_counters[slot],
+            self.slot_pending_tokens[slot],
+        ]
+        if num_cands > 0:
+            parts.extend(
+                (
+                    self.cand_fired[slot, :num_cands],
+                    self.cand_scan_len[slot, :num_cands],
+                    self.cand_last_bound[slot, :num_cands],
+                )
+            )
+        packed = torch.cat(parts, dim=0).tolist()
+        step_count = int(packed[0])
+        last_offer = int(packed[1])
+        has_pending = int(packed[2])
+        p_seq = int(packed[3])
+        p_cand = int(packed[4])
+        p_len = int(packed[5])
+        cursor = 6
+        counters = packed[cursor : cursor + NUM_COUNTERS]
+        cursor += NUM_COUNTERS
+        pend_all = packed[cursor : cursor + MAX_K]
+        cursor += MAX_K
+        if num_cands > 0:
+            fired = packed[cursor : cursor + num_cands]
+            cursor += num_cands
+            scan_len = packed[cursor : cursor + num_cands]
+            cursor += num_cands
+            last_bound = packed[cursor : cursor + num_cands]
+        else:
+            fired = []
+            scan_len = []
+            last_bound = []
+        pending_tuple = (
+            (tuple(pend_all[:p_len]), p_seq, p_cand) if has_pending else None
         )
-        last_bound = (
-            self.cand_last_bound[slot, :num_cands].tolist() if num_cands > 0 else []
-        )
-        last_offer = int(self.slot_last_offer_len[slot].item())
-        has_pending = int(self.slot_has_pending[slot].item())
-        pending_tuple = None
-        if has_pending:
-            p_seq = int(self.slot_pending_seq_len[slot].item())
-            p_cand = int(self.slot_pending_cand_idx[slot].item())
-            p_len = int(self.slot_pending_len[slot].item())
-            p_toks = tuple(self.slot_pending_tokens[slot, :p_len].tolist())
-            pending_tuple = (p_toks, p_seq, p_cand)
         steps = (
             self.slot_step_log[slot, :step_count].tolist() if step_count > 0 else []
         )
@@ -559,6 +594,7 @@ class V2GPUOverlayEngine:
                 np_row[0, idx] = b_idx
                 np_row[1, idx] = s_idx
                 np_row[2, idx] = slot
+                self._slot_dirty.add(slot)
             gpu_row = self._dispatch_gpu[ring]
             gpu_row[:, :n].copy_(self._dispatch_cpu[ring, :, :n], non_blocking=True)
 

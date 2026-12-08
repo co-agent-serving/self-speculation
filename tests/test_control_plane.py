@@ -1237,6 +1237,46 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(receipt.registered)
         self.assertEqual(receipt.details.get("d3_skipped"), "request_not_active")
 
+    async def test_async_feedback_returns_d1_immediately_and_clear_drains_background_submit(self) -> None:
+        submit_started = asyncio.Event()
+        release_submit = asyncio.Event()
+        submitted: list[str] = []
+        cleared: list[str] = []
+
+        class SlowFeedback(RecordingBundleFeedback):
+            async def submit(self, bundle):
+                submit_started.set()
+                await release_submit.wait()
+                submitted.append(bundle.request_id)
+                return await super().submit(bundle)
+
+            async def clear(self, request_id: str):
+                cleared.append(request_id)
+                return None
+
+        feedback = SlowFeedback()
+        engine = ForkEngine()
+        plane = SelfSpeculationControlPlane(
+            feedback,
+            CandidateBundleBuilder(tokenizer=encode),
+            fork_runner=SnapshotForkRunner(engine, encode, max_draft_tokens=32),
+        )
+        payload = {
+            **fork_payload(),
+            "options": {**fork_payload()["options"], "async_feedback": True},
+        }
+        # Must return D1 receipt immediately without waiting for SlowFeedback.submit!
+        receipt = await asyncio.wait_for(plane.fork(payload), timeout=0.2)
+        self.assertTrue(receipt.details.get("d3_async"))
+        self.assertEqual(len(receipt.details["bundle"]["candidates"]), 1)
+        await asyncio.wait_for(submit_started.wait(), timeout=0.2)
+        self.assertEqual(submitted, [])
+
+        # Clearing cancels and drains pending background submit cleanly before calling feedback.clear.
+        await asyncio.wait_for(plane.clear("actor-request"), timeout=0.2)
+        self.assertEqual(cleared, ["actor-request"])
+        self.assertEqual(submitted, [])
+
 
 def candidate_payload():
     return {
