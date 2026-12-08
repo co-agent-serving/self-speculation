@@ -1171,6 +1171,13 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([(c.name, c.arguments) for c in draft2.tool_calls], [("read", {"path": "a.txt"})])
         self.assertEqual(draft2.metadata["fork"]["logprobs"]["token_count"], 3)
 
+        # 3. Trailing-exit check honors arbitrary profile close_text (not just </tool_call>).
+        from self_speculation.control_plane import _trailing_exited_tool_calls
+
+        self.assertFalse(_trailing_exited_tool_calls("</call>\n<call>", "<call>", "</call>"))
+        self.assertFalse(_trailing_exited_tool_calls("</cal", "<call>", "</call>"))
+        self.assertTrue(_trailing_exited_tool_calls("</call>\nNow explaining", "<call>", "</call>"))
+
     async def test_prewarmed_actor_context_enables_empty_first_fork_and_capability(self) -> None:
         plane, _, engine = self.fixture()
         self.assertTrue(

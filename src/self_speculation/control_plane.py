@@ -1035,7 +1035,7 @@ class SnapshotForkRunner:
                         reached_max_calls
                         or decoded_tokens >= effective_max_draft_tokens
                         or _trailing_exited_tool_calls(
-                            trailing_after_call, continuation.boundary
+                            trailing_after_call, continuation.boundary, close_text
                         )
                     ):
                         stopped_early = True
@@ -1190,15 +1190,17 @@ def _find_subsequence(haystack: Sequence[int], needle: Sequence[int]) -> int:
     return -1
 
 
-def _trailing_exited_tool_calls(trailing: str, boundary: str) -> bool:
+def _trailing_exited_tool_calls(
+    trailing: str, boundary: str, close_text: str | None = None
+) -> bool:
     """True when text after a completed call leaves a tagged tool-call envelope."""
     if not trailing or not (boundary.startswith("<") and ">" in boundary):
         return False
     rest = trailing.lstrip()
     if not rest:
         return False
-    if boundary == "<tool_call>":
-        closing = "</tool_call>"
+    closing = close_text or ("</tool_call>" if boundary == "<tool_call>" else "")
+    if closing:
         if rest.startswith(closing):
             rest = rest[len(closing) :].lstrip()
             if not rest:
