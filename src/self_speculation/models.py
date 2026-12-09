@@ -2,9 +2,31 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field, replace
 from typing import Any, Mapping
 from uuid import uuid4
+
+try:
+    import orjson as _orjson
+except ImportError:  # pragma: no cover - optional fast path
+    _orjson = None  # type: ignore[assignment]
+
+
+def json_dumps_bytes(value: Any) -> bytes:
+    if _orjson is not None:
+        return _orjson.dumps(value)
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def json_loads(data: str | bytes) -> Any:
+    if _orjson is not None:
+        try:
+            return _orjson.loads(data)
+        except ValueError as error:
+            raw = data if isinstance(data, str) else data.decode("utf-8", errors="replace")
+            raise json.JSONDecodeError(str(error), raw, 0) from error
+    return json.loads(data)
 
 
 JsonValue = Any

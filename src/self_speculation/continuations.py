@@ -63,75 +63,43 @@ def _unclosed_envelope(
 
 
 def _active_envelope(
-    base_prompt: str,
-    generated_text: str,
-    envelopes: tuple[ReasoningEnvelope, ...],
+    base_prompt: str, generated_text: str, envelopes: tuple[ReasoningEnvelope, ...]
 ) -> ReasoningEnvelope | None:
     """Find an open generation envelope without inspecting earlier user text."""
-
-    generated = _unclosed_envelope(generated_text, envelopes)
-    if generated is not None:
+    if (generated := _unclosed_envelope(generated_text, envelopes)) is not None:
         return generated
-    stripped = base_prompt.rstrip()
-    if not stripped:
+    if not (stripped := base_prompt.rstrip()):
         return None
-    trailing: list[tuple[int, ReasoningEnvelope]] = []
-    for envelope in envelopes:
-        open_trimmed = envelope.open.rstrip()
-        if not open_trimmed or not stripped.endswith(open_trimmed):
-            continue
-        position = len(stripped) - len(open_trimmed)
-        if base_prompt.startswith(envelope.open, position) and (
-            envelope.close not in base_prompt[position:]
-        ):
-            trailing.append((position, envelope))
-    for position, envelope in sorted(
-        trailing, key=lambda item: item[0], reverse=True
-    ):
-        if _unclosed_envelope(
-            base_prompt[position:] + generated_text,
-            (envelope,),
-        ) is not None:
-            return envelope
+    trailing = [
+        (len(stripped) - len(open_trimmed), env)
+        for env in envelopes
+        if (open_trimmed := env.open.rstrip())
+        and stripped.endswith(open_trimmed)
+        and base_prompt.startswith(env.open, len(stripped) - len(open_trimmed))
+        and env.close not in base_prompt[len(stripped) - len(open_trimmed) :]
+    ]
+    for position, env in sorted(trailing, key=lambda item: item[0], reverse=True):
+        if _unclosed_envelope(base_prompt[position:] + generated_text, (env,)) is not None:
+            return env
     return None
 
 
-def _profile_envelope(
-    envelope: ReasoningEnvelope,
-    profile: ToolCallProfile | None,
-) -> ReasoningEnvelope:
+def _profile_envelope(envelope: ReasoningEnvelope, profile: ToolCallProfile | None) -> ReasoningEnvelope:
     if profile is None or envelope.name != "think_xml":
         return envelope
     metadata = profile.metadata
-    if (
-        "think_close_leading_newline" not in metadata
-        and "think_close_trailing" not in metadata
-    ):
+    if "think_close_leading_newline" not in metadata and "think_close_trailing" not in metadata:
         return envelope
     return ReasoningEnvelope(
-        name=envelope.name,
-        open=envelope.open,
-        close=envelope.close,
-        line_break_before_close=bool(
-            metadata.get(
-                "think_close_leading_newline",
-                envelope.line_break_before_close,
-            )
-        ),
+        name=envelope.name, open=envelope.open, close=envelope.close,
+        line_break_before_close=bool(metadata.get("think_close_leading_newline", envelope.line_break_before_close)),
         trailing=str(metadata.get("think_close_trailing", envelope.trailing)),
     )
 
 
 @dataclass(frozen=True, slots=True)
 class ContinuationPlanner:
-    """Compose a probe without crossing textual and structured CoT protocols.
-
-    Providers often expose reasoning and visible content as separate fields even
-    though a local chat template places them inside a textual envelope.  When
-    the opening marker is present in the rendered prompt, the planner restores
-    that transition in its original position.  Opaque or separately signed
-    reasoning has no safe textual reconstruction and is rejected.
-    """
+    """Compose a probe without crossing textual and structured CoT protocols."""
 
     envelopes: tuple[ReasoningEnvelope, ...] = DEFAULT_REASONING_ENVELOPES
 
@@ -147,68 +115,35 @@ class ContinuationPlanner:
         syntax = (
             tool_call_syntax(tool_format)
             if profile is None
-            else ToolCallSyntax(
-                boundary=profile.boundary_text,
-                probe_prefix=profile.probe_prefix,
-                close=profile.close_text,
-            )
+            else ToolCallSyntax(profile.boundary_text, profile.probe_prefix, profile.close_text)
         )
-        tool_prefix = (
-            forced_prefix if forced_prefix is not None else syntax.probe_prefix
-        )
+        tool_prefix = syntax.probe_prefix if forced_prefix is None else forced_prefix
         if not tool_prefix:
             raise ContinuationFormatError("forced tool-call prefix must not be empty")
         if not tool_prefix.startswith(syntax.boundary):
-            raise ContinuationFormatError(
-                f"tool-call prefix for {tool_format!r} must start with "
-                f"{syntax.boundary!r}"
-            )
+            raise ContinuationFormatError(f"tool-call prefix for {tool_format!r} must start with {syntax.boundary!r}")
 
-        normalized_split = snapshot.generated_text in (
-            "",
-            snapshot.reasoning + snapshot.content,
-        )
-        if snapshot.reasoning and normalized_split:
-            envelope = _active_envelope(
-                base_prompt,
-                snapshot.reasoning,
-                self.envelopes,
-            )
+        if snapshot.reasoning and snapshot.generated_text in ("", snapshot.reasoning + snapshot.content):
+            envelope = _active_envelope(base_prompt, snapshot.reasoning, self.envelopes)
             if envelope is None:
                 raise ContinuationFormatError(
-                    "reasoning was exposed as a separate field without a matching "
-                    "text envelope; use an engine-native fork that preserves its "
-                    "structured or signed reasoning state"
+                    "reasoning was exposed as a separate field without a matching text envelope; "
+                    "use an engine-native fork that preserves its structured or signed reasoning state"
                 )
             transition = _profile_envelope(envelope, profile).exit(snapshot.reasoning)
-            if snapshot.content:
-                return ForkContinuation(
-                    observed_text=(
-                        snapshot.reasoning + transition + snapshot.content
-                    ),
-                    forced_suffix=tool_prefix,
-                    decoder_prefix=tool_prefix,
-                    boundary=syntax.boundary,
-                    tool_format=tool_format,
-                    reasoning_format=envelope.name,
-                    reconstructed_transition=True,
-                )
             return ForkContinuation(
-                observed_text=snapshot.reasoning,
-                forced_suffix=transition + tool_prefix,
+                observed_text=snapshot.reasoning + transition + snapshot.content if snapshot.content else snapshot.reasoning,
+                forced_suffix=tool_prefix if snapshot.content else transition + tool_prefix,
                 decoder_prefix=tool_prefix,
                 boundary=syntax.boundary,
                 tool_format=tool_format,
                 reasoning_format=envelope.name,
+                reconstructed_transition=bool(snapshot.content),
             )
 
         observed = snapshot.generated_text
         envelope = _active_envelope(base_prompt, observed, self.envelopes)
-        exit_text = (
-            _profile_envelope(envelope, profile).exit(observed)
-            if envelope is not None
-            else ""
-        )
+        exit_text = _profile_envelope(envelope, profile).exit(observed) if envelope is not None else ""
         return ForkContinuation(
             observed_text=observed,
             forced_suffix=exit_text + tool_prefix,

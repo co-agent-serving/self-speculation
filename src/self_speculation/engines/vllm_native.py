@@ -29,16 +29,14 @@ def _native_logprobs(value: Any) -> tuple[TokenLogprob, ...]:
         if not isinstance(position, Mapping) or not position:
             continue
         alternatives: dict[str, float] = {}
-        selected_token = ""
-        selected_logprob: float | None = None
+        selected_token, selected_logprob = "", None
         for token_id, item in position.items():
             token = getattr(item, "decoded_token", None)
             token_text = str(token if token is not None else token_id)
             logprob = getattr(item, "logprob", item if isinstance(item, float) else None)
             if logprob is not None:
                 alternatives[token_text] = float(logprob)
-            rank = getattr(item, "rank", None)
-            if selected_logprob is None or rank == 1:
+            if selected_logprob is None or getattr(item, "rank", None) == 1:
                 selected_token = token_text
                 selected_logprob = float(logprob) if logprob is not None else None
         result.append(TokenLogprob(selected_token, selected_logprob, alternatives))
@@ -107,22 +105,14 @@ class VLLMNativeEngine:
         if nested is not None and not isinstance(nested, Mapping):
             raise TypeError("extra['sampling_params'] must be a mapping")
         options = dict(nested or {})
-        if request.max_tokens is not None:
-            options.setdefault("max_tokens", request.max_tokens)
-        if request.temperature is not None:
-            options.setdefault("temperature", request.temperature)
+        for key, value in (("max_tokens", request.max_tokens), ("temperature", request.temperature)):
+            if value is not None:
+                options.setdefault(key, value)
         if request.stop:
             options.setdefault("stop", list(request.stop))
-        if "include_stop_str_in_output" in request.extra:
-            options.setdefault(
-                "include_stop_str_in_output",
-                bool(request.extra["include_stop_str_in_output"]),
-            )
-        if "skip_special_tokens" in request.extra:
-            options.setdefault(
-                "skip_special_tokens",
-                bool(request.extra["skip_special_tokens"]),
-            )
+        for flag in ("include_stop_str_in_output", "skip_special_tokens"):
+            if flag in request.extra:
+                options.setdefault(flag, bool(request.extra[flag]))
 
         mode: OutputMode = "cumulative"
         try:
@@ -138,17 +128,14 @@ class VLLMNativeEngine:
         if self.sampling_params_factory is None:
             params, default_mode = self._default_sampling_params(request)
             return params, self.output_mode if self.output_mode != "auto" else default_mode
-        params = await _resolve(self.sampling_params_factory(request))
-        return params, self.output_mode
+        return await _resolve(self.sampling_params_factory(request)), self.output_mode
 
     async def _prompt(self, request: InferenceRequest) -> Any:
         prompt_token_ids = request.extra.get("prompt_token_ids")
         if prompt_token_ids is not None:
             return {
                 "prompt_token_ids": (
-                    prompt_token_ids
-                    if isinstance(prompt_token_ids, list)
-                    else [int(token) for token in prompt_token_ids]
+                    prompt_token_ids if isinstance(prompt_token_ids, list) else [int(t) for t in prompt_token_ids]
                 )
             }
         if request.prompt is not None:
@@ -158,8 +145,7 @@ class VLLMNativeEngine:
         return await _resolve(self.prompt_renderer(request))
 
     async def _abort(self, request_id: str) -> None:
-        abort = getattr(self.engine, "abort", None)
-        if abort is not None:
+        if (abort := getattr(self.engine, "abort", None)) is not None:
             await _resolve(abort(request_id))
 
     async def stream(self, request: InferenceRequest) -> AsyncIterator[StreamChunk]:
@@ -171,17 +157,12 @@ class VLLMNativeEngine:
 
         results = await _resolve(
             self.engine.generate(
-                prompt=prompt,
-                sampling_params=sampling_params,
-                request_id=request.request_id,
-                **dict(generate_kwargs),
+                prompt=prompt, sampling_params=sampling_params,
+                request_id=request.request_id, **dict(generate_kwargs),
             )
         )
-        previous_text = ""
-        previous_ids: list[int] = []
-        completion_tokens = 0
-        completed = False
-        exhausted = False
+        previous_text, previous_ids, completion_tokens = "", [], 0
+        completed = exhausted = False
         try:
             async for request_output in results:
                 outputs = getattr(request_output, "outputs", ())
@@ -189,50 +170,36 @@ class VLLMNativeEngine:
                     continue
                 output = outputs[self.choice_index]
                 text = str(getattr(output, "text", ""))
-                raw_ids = getattr(output, "token_ids", ())
-                token_ids = tuple(int(item) for item in raw_ids)
+                token_ids = tuple(int(item) for item in getattr(output, "token_ids", ()))
+                prev_len = len(previous_ids)
 
                 if output_mode == "delta":
-                    delta_text = text
-                    delta_ids = token_ids
+                    delta_text, delta_ids = text, token_ids
                     completion_tokens += len(token_ids)
                 else:
-                    cumulative = output_mode == "cumulative"
-                    if output_mode == "auto":
-                        cumulative = (
-                            bool(previous_text)
-                            and text.startswith(previous_text)
-                            or bool(previous_ids)
-                            and len(token_ids) >= len(previous_ids)
-                            and list(token_ids[: len(previous_ids)]) == previous_ids
+                    cumulative = output_mode == "cumulative" or (
+                        output_mode == "auto"
+                        and (
+                            (bool(previous_text) and text.startswith(previous_text))
+                            or (bool(previous_ids) and len(token_ids) >= prev_len and list(token_ids[:prev_len]) == previous_ids)
                         )
+                    )
                     if cumulative:
-                        delta_text = (
-                            text[len(previous_text) :]
-                            if text.startswith(previous_text)
-                            else text
-                        )
-                        prev_len = len(previous_ids)
+                        delta_text = text[len(previous_text) :] if text.startswith(previous_text) else text
                         delta_ids = (
                             token_ids[prev_len:]
-                            if len(token_ids) >= prev_len
-                            and list(token_ids[:prev_len]) == previous_ids
+                            if len(token_ids) >= prev_len and list(token_ids[:prev_len]) == previous_ids
                             else token_ids
                         )
-                        previous_text = text
-                        previous_ids = list(token_ids)
-                        completion_tokens = len(previous_ids)
+                        previous_text, previous_ids = text, list(token_ids)
                     else:
-                        delta_text = text
-                        delta_ids = token_ids
+                        delta_text, delta_ids = text, token_ids
                         previous_text += text
                         previous_ids.extend(token_ids)
-                        completion_tokens = len(previous_ids)
+                    completion_tokens = len(previous_ids)
 
                 finished = bool(getattr(request_output, "finished", False))
-                finish_reason = getattr(output, "finish_reason", None)
-                if finished and finish_reason is None:
-                    finish_reason = "stop"
+                finish_reason = getattr(output, "finish_reason", None) or ("stop" if finished else None)
                 completed = completed or finished
                 prompt_ids = getattr(request_output, "prompt_token_ids", ()) or ()
                 cached_tokens = getattr(request_output, "num_cached_tokens", None)
@@ -245,11 +212,7 @@ class VLLMNativeEngine:
                         "prompt_tokens": len(prompt_ids),
                         "completion_tokens": completion_tokens,
                         "total_tokens": len(prompt_ids) + completion_tokens,
-                        **(
-                            {"cache_read_tokens": int(cached_tokens)}
-                            if cached_tokens is not None
-                            else {}
-                        ),
+                        **({"cache_read_tokens": int(cached_tokens)} if cached_tokens is not None else {}),
                     },
                     raw=request_output,
                 )
@@ -257,6 +220,5 @@ class VLLMNativeEngine:
         finally:
             if not completed and not exhausted:
                 await self._abort(request.request_id)
-            close = getattr(results, "aclose", None)
-            if close is not None:
+            if (close := getattr(results, "aclose", None)) is not None:
                 await close()

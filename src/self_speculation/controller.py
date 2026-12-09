@@ -158,17 +158,11 @@ class ForkController:
 
         try:
             while any(task is not None for task in (main_task, fork_task, draft_task)):
-                tasks = {
-                    task
-                    for task in (main_task, fork_task, draft_task)
-                    if task is not None
-                }
                 done, _ = await asyncio.wait(
-                    tasks, return_when=asyncio.FIRST_COMPLETED
+                    {task for task in (main_task, fork_task, draft_task) if task is not None},
+                    return_when=asyncio.FIRST_COMPLETED,
                 )
 
-                # Process main first when tasks complete in the same loop. This
-                # keeps snapshots deterministic and opens the fork immediately.
                 if main_task is not None and main_task in done:
                     try:
                         chunk = main_task.result()
@@ -177,45 +171,33 @@ class ForkController:
                         yield MainCompletedEvent(snapshot)
                         if not fork_started:
                             fork_terminal = True
-                            yield ForkSkippedEvent(
-                                "main stream completed before the fork trigger"
-                            )
+                            yield ForkSkippedEvent("main stream completed before the fork trigger")
                     else:
                         snapshot = snapshot.append(chunk)
                         yield MainChunkEvent(chunk, snapshot)
-
                         if not fork_started and self.trigger(snapshot, chunk):
                             fork_started = True
                             try:
                                 fork_request = await self.builder.build(request, snapshot)
                                 validate_request(self.fork_engine, fork_request)
                                 decoder = self.decoder_factory()
-                                fork_iterator = self.fork_engine.stream(
-                                    fork_request
-                                ).__aiter__()
+                                fork_iterator = self.fork_engine.stream(fork_request).__aiter__()
                                 fork_task = asyncio.create_task(anext(fork_iterator))
                             except Exception as error:
                                 fork_terminal = True
-                                failure = ForkFailedEvent("build", error)
-                                yield failure
+                                yield ForkFailedEvent("build", error)
                                 if self.strict_fork_errors:
                                     raise
                             else:
                                 yield ForkStartedEvent(fork_request, snapshot)
-
                         main_task = asyncio.create_task(anext(main_iterator))
 
-                # A fork that loses the race with the authoritative stream can
-                # no longer accelerate that request. Give main completion
-                # precedence even when both tasks become ready in one loop turn.
                 if main_task is None and fork_task is not None:
                     fork_task.cancel()
                     await asyncio.gather(fork_task, return_exceptions=True)
                     fork_task = None
                     fork_terminal = True
-                    yield ForkSkippedEvent(
-                        "main stream completed before the fork finished"
-                    )
+                    yield ForkSkippedEvent("main stream completed before the fork finished")
                 if main_task is None and draft_task is not None:
                     draft_task.cancel()
                     await asyncio.gather(draft_task, return_exceptions=True)
@@ -231,8 +213,7 @@ class ForkController:
                             final_calls = tuple(decoder.finish())
                         except Exception as error:
                             fork_terminal = True
-                            failure = ForkFailedEvent("decode", error)
-                            yield failure
+                            yield ForkFailedEvent("decode", error)
                             if self.strict_fork_errors:
                                 raise
                         else:
@@ -245,8 +226,7 @@ class ForkController:
                     except Exception as error:
                         fork_task = None
                         fork_terminal = True
-                        failure = ForkFailedEvent("stream", error)
-                        yield failure
+                        yield ForkFailedEvent("stream", error)
                         if self.strict_fork_errors:
                             raise
                     else:
@@ -257,8 +237,7 @@ class ForkController:
                         except Exception as error:
                             fork_task = None
                             fork_terminal = True
-                            failure = ForkFailedEvent("decode", error)
-                            yield failure
+                            yield ForkFailedEvent("decode", error)
                             if self.strict_fork_errors:
                                 raise
                             if fork_iterator is not None:
@@ -271,15 +250,11 @@ class ForkController:
                             fork_task = asyncio.create_task(anext(fork_iterator))
 
                 if draft_task is not None and draft_task in done:
-                    completed_draft_task = draft_task
-                    draft_task = None
+                    completed_draft_task, draft_task = draft_task, None
                     try:
                         draft, receipt = completed_draft_task.result()
                     except _DraftOperationError as operation_error:
-                        failure = DraftFailedEvent(
-                            operation_error.stage, operation_error.error
-                        )
-                        yield failure
+                        yield DraftFailedEvent(operation_error.stage, operation_error.error)
                         if self.strict_draft_errors:
                             raise operation_error.error
                     else:
@@ -292,8 +267,7 @@ class ForkController:
                 try:
                     await self.draft_feedback.clear(request.request_id)
                 except Exception as error:
-                    failure = DraftFailedEvent("clear", error)
-                    yield failure
+                    yield DraftFailedEvent("clear", error)
                     if self.strict_draft_errors:
                         raise
                 else:
@@ -301,11 +275,7 @@ class ForkController:
                 finally:
                     draft_cleared = True
         finally:
-            pending = [
-                task
-                for task in (main_task, fork_task, draft_task)
-                if task is not None
-            ]
+            pending = [task for task in (main_task, fork_task, draft_task) if task is not None]
             for task in pending:
                 task.cancel()
             if pending:
@@ -313,11 +283,7 @@ class ForkController:
             await _close(main_iterator)
             if fork_iterator is not None:
                 await _close(fork_iterator)
-            if (
-                draft_started
-                and not draft_cleared
-                and self.draft_feedback is not None
-            ):
+            if draft_started and not draft_cleared and self.draft_feedback is not None:
                 try:
                     await self.draft_feedback.clear(request.request_id)
                 except Exception:

@@ -38,7 +38,7 @@ from .engines import (
     verify_fork_cache,
 )
 from .forks import PrefixForkBuilder, PromptRenderer, render_fork_base
-from .models import InferenceRequest, StreamSnapshot, TokenLogprob, ToolCall
+from .models import InferenceRequest, StreamSnapshot, TokenLogprob, ToolCall, json_dumps_bytes
 from .protocols import (
     ProfileRegistry,
     ProfileResolution,
@@ -1491,7 +1491,7 @@ def install_self_speculation_routes(
     if getattr(state, marker, False):
         return False
     try:
-        from fastapi import HTTPException
+        from fastapi import HTTPException, Response
     except ImportError as error:  # pragma: no cover - optional dependency
         raise ImportError("control-plane routes require: pip install 'self-speculation[server]'") from error
 
@@ -1505,34 +1505,37 @@ def install_self_speculation_routes(
         except Exception as error:
             raise HTTPException(status_code=503, detail=str(error)) from error
 
-    def receipt_payload(receipt: DraftReceipt) -> dict[str, Any]:
-        return {
+    def _json_response(payload: Any) -> Response:
+        return Response(content=json_dumps_bytes(payload), media_type="application/json")
+
+    def receipt_payload(receipt: DraftReceipt) -> Response:
+        return _json_response({
             "request_id": receipt.request_id,
             "registered": receipt.registered,
             "draft_token_count": receipt.draft_token_count,
             "accepted_token_count": receipt.accepted_token_count,
             "details": dict(receipt.details),
-        }
+        })
 
-    async def candidates(payload: dict[str, Any]) -> dict[str, Any]:
+    async def candidates(payload: dict[str, Any]) -> Response:
         return receipt_payload(await _guard(control_plane.submit_candidates(payload)))
 
-    async def fork(payload: dict[str, Any]) -> dict[str, Any]:
+    async def fork(payload: dict[str, Any]) -> Response:
         return receipt_payload(await _guard(control_plane.fork(payload)))
 
-    async def clear(payload: dict[str, Any]) -> dict[str, Any]:
+    async def clear(payload: dict[str, Any]) -> Response:
         request_id = str(payload.get("request_id") or "")
         verification = await _guard(control_plane.clear(request_id))
-        return {
+        return _json_response({
             "status": "cleared",
             "request_id": request_id,
             **({"verification": verification.to_mapping()} if verification is not None else {}),
-        }
+        })
 
-    async def capabilities() -> dict[str, Any]:
+    async def capabilities() -> Response:
         runner = control_plane.fork_runner
         cached = bool(runner is not None and runner.max_cached_bases > 0)
-        return {
+        return _json_response({
             "capabilities": {
                 "fork": runner is not None,
                 "candidates": True,
@@ -1541,7 +1544,7 @@ def install_self_speculation_routes(
             },
             "cached_context": cached,
             "prewarmed_context": bool(prewarmed_context and cached),
-        }
+        })
 
     add_api_route(prefix + "/candidates", candidates, methods=["POST"])
     add_api_route(prefix + "/fork", fork, methods=["POST"])

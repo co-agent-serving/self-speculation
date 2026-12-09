@@ -239,5 +239,4 @@ class StreamingToolCallDecoder:
         if self._finished:
             return ()
         self._finished = True
-        structured = self._structured_calls(final=True)
-        return structured or self._text_calls()
+        return self._structured_calls(final=True) or self._text_calls()

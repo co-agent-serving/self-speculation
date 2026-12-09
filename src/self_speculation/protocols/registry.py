@@ -133,103 +133,39 @@ class ProfileRegistry:
 def default_profile_registry() -> ProfileRegistry:
     registry = ProfileRegistry()
     d3 = ToolCallProtocolCapabilities(d1=True, d2=True, d3=True)
-    registry.register(
+    for profile in (
         ToolCallProfile(
-            profile_id="qwen4_xml",
-            aliases=("qwen4",),
-            parser="qwen4_xml",
-            formatter="qwen4_xml",
-            prompt_renderer="native_tools",
-            boundary_text="<tool_call>",
-            probe_prefix="<tool_call>\n",
-            close_text="</tool_call>",
-            model_patterns=(r"(?:^|[/_.-])qwen4(?:\b|[-_./])",),
-            capabilities=d3,
-            metadata={
-                "family": "qwen4",
-                "think_close_leading_newline": False,
-                "think_close_trailing": "",
-            },
-        )
-    )
-    registry.register(
+            "qwen4_xml", "qwen4_xml", "qwen4_xml", "native_tools", "<tool_call>", "<tool_call>\n", "</tool_call>",
+            aliases=("qwen4",), model_patterns=(r"(?:^|[/_.-])qwen4(?:\b|[-_./])",), capabilities=d3,
+            metadata={"family": "qwen4", "think_close_leading_newline": False, "think_close_trailing": ""},
+        ),
         ToolCallProfile(
-            profile_id="qwen35_xml",
-            aliases=("qwen3.5_xml", "qwen_xml"),
-            parser="qwen_xml",
-            formatter="qwen_xml",
-            prompt_renderer="native_tools",
-            boundary_text="<tool_call>",
-            probe_prefix="<tool_call>\n<function=",
-            close_text="</tool_call>",
-            model_patterns=(r"qwen3\.[5-9]", r"qwen3_[5-9]", r"qwen3[5-9]"),
-            template_markers=("<function=", "<parameter="),
-            capabilities=d3,
-            metadata={"family": "qwen3.5"},
-        )
-    )
-    registry.register(
+            "qwen35_xml", "qwen_xml", "qwen_xml", "native_tools", "<tool_call>", "<tool_call>\n<function=", "</tool_call>",
+            aliases=("qwen3.5_xml", "qwen_xml"), model_patterns=(r"qwen3\.[5-9]", r"qwen3_[5-9]", r"qwen3[5-9]"),
+            template_markers=("<function=", "<parameter="), capabilities=d3, metadata={"family": "qwen3.5"},
+        ),
         ToolCallProfile(
-            profile_id="qwen35_tagged_json",
-            aliases=("qwen3.5_tagged_json", "qwen35_json"),
-            parser="tagged_json",
-            formatter="tagged_json",
-            prompt_renderer="qwen_json_tools",
-            boundary_text="<tool_call>",
-            probe_prefix='<tool_call>\n{"name":"',
-            close_text="</tool_call>",
-            model_patterns=(r"qwen3\.[5-9]", r"qwen3_[5-9]", r"qwen3[5-9]"),
-            capabilities=d3,
-            metadata={
-                "family": "qwen3.5",
-                "requires_actor_json_template": True,
-            },
-        )
-    )
-    registry.register(
+            "qwen35_tagged_json", "tagged_json", "tagged_json", "qwen_json_tools", "<tool_call>", '<tool_call>\n{"name":"', "</tool_call>",
+            aliases=("qwen3.5_tagged_json", "qwen35_json"), model_patterns=(r"qwen3\.[5-9]", r"qwen3_[5-9]", r"qwen3[5-9]"),
+            capabilities=d3, metadata={"family": "qwen3.5", "requires_actor_json_template": True},
+        ),
         ToolCallProfile(
-            profile_id="qwen3_tagged_json",
-            aliases=("qwen3_json", "qwen3"),
-            parser="tagged_json",
-            formatter="tagged_json",
-            prompt_renderer="qwen_json_tools",
-            boundary_text="<tool_call>",
-            probe_prefix='<tool_call>\n{"name":"',
-            close_text="</tool_call>",
-            model_patterns=(r"(?:^|[/_.-])qwen3(?:-|$|/)",),
-            capabilities=d3,
-            metadata={"family": "qwen3"},
-        )
-    )
-    registry.register(
+            "qwen3_tagged_json", "tagged_json", "tagged_json", "qwen_json_tools", "<tool_call>", '<tool_call>\n{"name":"', "</tool_call>",
+            aliases=("qwen3_json", "qwen3"), model_patterns=(r"(?:^|[/_.-])qwen3(?:-|$|/)",),
+            capabilities=d3, metadata={"family": "qwen3"},
+        ),
         ToolCallProfile(
-            profile_id="deepseek_v4_dsml",
-            aliases=("deepseek4_dsml", "deepseek_dsml"),
-            parser="deepseek_dsml",
-            formatter="deepseek_dsml",
-            prompt_renderer="native_tools",
-            boundary_text="<｜DSML｜tool_calls>",
-            probe_prefix='<｜DSML｜tool_calls>\n<｜DSML｜invoke name="',
-            close_text="</｜DSML｜tool_calls>",
-            model_patterns=(r"deepseek(?:[-_.]?v)?4(?:\b|[-_/])",),
-            template_markers=("dsml", "tool_calls", "invoke"),
-            capabilities=d3,
-            metadata={"family": "deepseek_v4"},
-        )
-    )
-    registry.register(
+            "deepseek_v4_dsml", "deepseek_dsml", "deepseek_dsml", "native_tools", "<｜DSML｜tool_calls>",
+            '<｜DSML｜tool_calls>\n<｜DSML｜invoke name="', "</｜DSML｜tool_calls>",
+            aliases=("deepseek4_dsml", "deepseek_dsml"), model_patterns=(r"deepseek(?:[-_.]?v)?4(?:\b|[-_/])",),
+            template_markers=("dsml", "tool_calls", "invoke"), capabilities=d3, metadata={"family": "deepseek_v4"},
+        ),
         ToolCallProfile(
-            profile_id="tagged_json",
-            parser="tagged_json",
-            formatter="tagged_json",
-            prompt_renderer="configured_tools",
-            boundary_text="<tool_call>",
-            probe_prefix='<tool_call>\n{"name":"',
-            close_text="</tool_call>",
-            capabilities=d3,
-            metadata={"family": "generic"},
-        )
-    )
+            "tagged_json", "tagged_json", "tagged_json", "configured_tools", "<tool_call>", '<tool_call>\n{"name":"', "</tool_call>",
+            capabilities=d3, metadata={"family": "generic"},
+        ),
+    ):
+        registry.register(profile)
     return registry
 
 

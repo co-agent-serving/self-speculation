@@ -3,27 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-import json
 from typing import Any, TYPE_CHECKING
 from urllib.parse import quote
 
-try:
-    import orjson as _orjson
-except ImportError:  # pragma: no cover - optional fast path
-    _orjson = None  # type: ignore[assignment]
-
-
-def _json_dumps_bytes(value: Any) -> bytes:
-    if _orjson is not None:
-        return _orjson.dumps(value)
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-
-
-def _json_loads_bytes(data: bytes) -> Any:
-    if _orjson is not None:
-        return _orjson.loads(data)
-    return json.loads(data)
-
+from ..models import json_dumps_bytes, json_loads
 from .base import DraftBundle, DraftReceipt, DraftRequest, DraftVerificationOutcome
 from .callable import normalize_draft_receipt
 
@@ -145,7 +128,7 @@ class HTTPDraftFeedback:
         if not response.content:
             return None
         try:
-            payload = _json_loads_bytes(response.content)
+            payload = json_loads(response.content)
         except ValueError as error:
             raise DraftFeedbackHTTPError("draft sidecar returned invalid JSON") from error
         if isinstance(payload, Mapping):
@@ -159,42 +142,27 @@ class HTTPDraftFeedback:
         headers.setdefault("Content-Type", "application/json")
         response = await self._client.post(
             self._url(self.submit_path),
-            content=_json_dumps_bytes(dict(self.submit_payload(bundle))),
+            content=json_dumps_bytes(dict(self.submit_payload(bundle))),
             headers=headers,
             timeout=self.timeout,
         )
         response.raise_for_status()
-        payload = self._response_payload(response)
-        return normalize_draft_receipt(payload, bundle)
+        return normalize_draft_receipt(self._response_payload(response), bundle)
 
-    async def clear(
-        self, request_id: str
-    ) -> DraftVerificationOutcome | None:
+    async def clear(self, request_id: str) -> DraftVerificationOutcome | None:
         payload = self.clear_payload(request_id)
         headers = self._headers()
-        request_kwargs: dict[str, Any] = {
-            "headers": headers,
-            "timeout": self.timeout,
-        }
+        request_kwargs: dict[str, Any] = {"headers": headers, "timeout": self.timeout}
         if payload is not None:
             headers.setdefault("Content-Type", "application/json")
-            request_kwargs["content"] = _json_dumps_bytes(dict(payload))
+            request_kwargs["content"] = json_dumps_bytes(dict(payload))
         response = await self._client.request(
-            self.clear_method,
-            self._url(self.clear_path, request_id),
-            **request_kwargs,
+            self.clear_method, self._url(self.clear_path, request_id), **request_kwargs
         )
         response.raise_for_status()
         response_payload = self._response_payload(response)
-        if not isinstance(response_payload, Mapping):
-            return None
-        verification = response_payload.get("verification")
-        if not isinstance(verification, Mapping):
-            return None
-        return DraftVerificationOutcome.from_mapping(
-            request_id,
-            verification,
-        )
+        verification = response_payload.get("verification") if isinstance(response_payload, Mapping) else None
+        return DraftVerificationOutcome.from_mapping(request_id, verification) if isinstance(verification, Mapping) else None
 
     async def aclose(self) -> None:
         if self._owns_client:

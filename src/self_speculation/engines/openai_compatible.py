@@ -7,32 +7,14 @@ import json
 from collections.abc import AsyncIterator, Mapping
 from typing import Any, Awaitable, Callable, TYPE_CHECKING
 
-try:
-    import orjson as _orjson
-except ImportError:  # pragma: no cover - optional fast path
-    _orjson = None  # type: ignore[assignment]
-
-
-def _json_dumps_bytes(value: Any) -> bytes:
-    if _orjson is not None:
-        return _orjson.dumps(value)
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-
-
-def _json_loads(data: str) -> Any:
-    if _orjson is not None:
-        try:
-            return _orjson.loads(data)
-        except ValueError as error:
-            raise json.JSONDecodeError(str(error), data, 0) from error
-    return json.loads(data)
-
 from ..models import (
     EngineCapabilities,
     InferenceRequest,
     StreamChunk,
     TokenLogprob,
     ToolCallDelta,
+    json_dumps_bytes,
+    json_loads,
 )
 
 if TYPE_CHECKING:
@@ -335,7 +317,7 @@ class OpenAICompatibleEngine:
         async with self._client.stream(
             "POST",
             url,
-            content=_json_dumps_bytes(body),
+            content=json_dumps_bytes(body),
             headers=headers,
             timeout=self.timeout,
         ) as response:
@@ -348,7 +330,7 @@ class OpenAICompatibleEngine:
                 if data == "[DONE]":
                     break
                 try:
-                    payload = _json_loads(data)
+                    payload = json_loads(data)
                 except json.JSONDecodeError as error:
                     raise OpenAIStreamError(f"invalid SSE JSON: {data[:200]}") from error
                 if not isinstance(payload, Mapping):
