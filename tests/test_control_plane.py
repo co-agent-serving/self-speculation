@@ -1752,6 +1752,22 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
                         logprobs=(TokenLogprob('.txt"}}\n</tool_call>', -0.02),),
                     )
                     return
+                if mode == "boundary_before_call":
+                    plane_ref[0].append_actor_generated_token_ids(
+                        req_id, encode("</think>\n<tool_call>")
+                    )
+                    yield StreamChunk(
+                        text='read", "arguments": {"path": "a',
+                        token_ids=(1, 2),
+                        logprobs=(TokenLogprob("read", -0.02), TokenLogprob('", "arguments": {"path": "a', -0.02)),
+                    )
+                    chunks_yielded += 1
+                    yield StreamChunk(
+                        text='.txt"}}\n</tool_call>',
+                        token_ids=(3,),
+                        logprobs=(TokenLogprob('.txt"}}\n</tool_call>', -0.02),),
+                    )
+                    return
                 # Chunk 1 finishes Call #1 cleanly.
                 yield StreamChunk(
                     text='read", "arguments": {"path": "a.txt"}}\n</tool_call>',
@@ -1762,11 +1778,36 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
                         TokenLogprob("\n</tool_call>", -0.01),
                     ),
                 )
-                # Actor now enters <tool_call> while fork starts Call #2.
+                # Actor now transitions while fork starts Call #2.
                 if mode == "boundary":
                     plane_ref[0].append_actor_generated_token_ids(
                         req_id, encode("</think>\n<tool_call>")
                     )
+                elif mode == "reasoning_closed":
+                    plane_ref[0].append_actor_generated_token_ids(
+                        req_id, encode("</think>\n")
+                    )
+                elif mode == "long_call2":
+                    chunks_yielded += 1
+                    yield StreamChunk(
+                        text='\n<tool_call>\n{"name": "bash", "arguments": {"command": "long_start',
+                        token_ids=(10, 20),
+                        logprobs=(
+                            TokenLogprob("\n<tool_call>", -0.4),
+                            TokenLogprob("long_start", -0.4),
+                        ),
+                    )
+                    for i in range(5):
+                        chunks_yielded += 1
+                        yield StreamChunk(
+                            text=f" part_{i}",
+                            token_ids=(30 + i, 40 + i),
+                            logprobs=(
+                                TokenLogprob(f"tok_a_{i}", -0.4),
+                                TokenLogprob(f"tok_b_{i}", -0.4),
+                            ),
+                        )
+                    return
                 else:
                     plane_ref[0].fork_runner.evict_cached_base(req_id)
                 chunks_yielded += 1
@@ -1848,6 +1889,32 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ControlRequestClosedError):
             await plane.fork(register_live("actor-live-3"))
         self.assertEqual(chunks_yielded, 1)
+
+        # Case 4: Actor exits reasoning (</think>) after Call #1 -> early-returns [Call #1] before <tool_call>.
+        mode = "reasoning_closed"
+        chunks_yielded = 0
+        receipt4 = await plane.fork(register_live("actor-live-4"))
+        calls4 = receipt4.details["bundle"]["candidates"][0]["tool_calls"]
+        self.assertEqual([c["name"] for c in calls4], ["read"])
+        self.assertEqual(chunks_yielded, 2)
+
+        # Case 5: Actor enters <tool_call> before any call is decoded -> aborts immediately.
+        mode = "boundary_before_call"
+        chunks_yielded = 0
+        with self.assertRaisesRegex(ControlRequestClosedError, "superseded by actor tool call"):
+            await plane.fork(register_live("actor-live-5"))
+        self.assertEqual(chunks_yielded, 1)
+
+        # Case 6: Long Call #2 exceeds additional_call_max_tokens -> early-returns [Call #1] with exact logprobs.
+        mode = "long_call2"
+        chunks_yielded = 0
+        payload6 = register_live("actor-live-6")
+        payload6["options"]["additional_call_max_tokens"] = 4
+        receipt6 = await plane.fork(payload6)
+        cand6 = receipt6.details["bundle"]["candidates"][0]
+        self.assertEqual([c["name"] for c in cand6["tool_calls"]], ["read"])
+        self.assertEqual(cand6["fork"]["logprobs"]["token_count"], 3)
+        self.assertEqual(chunks_yielded, 3)
 
 
 def candidate_payload():

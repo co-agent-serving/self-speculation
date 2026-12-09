@@ -585,6 +585,7 @@ class SnapshotForkRunner:
     token_decoder: Any = None
     max_cached_bases: int = 256
     prewarm_wait_s: float = 0.0
+    additional_call_max_tokens: int = 96
     _base_cache: dict[tuple[str, str], tuple[InferenceRequest, Any, str]] = field(
         default_factory=dict, init=False, repr=False
     )
@@ -617,6 +618,8 @@ class SnapshotForkRunner:
             raise ValueError("max_cached_bases must be non-negative")
         if self.prewarm_wait_s < 0:
             raise ValueError("prewarm_wait_s must be non-negative")
+        if self.additional_call_max_tokens < 0:
+            raise ValueError("additional_call_max_tokens must be non-negative")
         validate_fork_cache(self.engine, self.cache_policy)
 
     def register_actor_context(
@@ -980,6 +983,7 @@ class SnapshotForkRunner:
         used_exact_token_ids = False
         close_ids: tuple[int, ...] = ()
         boundary_ids: tuple[int, ...] = ()
+        initial_close_pos = -1
         last_checked_actor_gen_len = 0
         if actor_prompt_ids is not None:
             gen_ids = list(self._actor_generated_token_ids.get(request_id) or ())
@@ -997,6 +1001,7 @@ class SnapshotForkRunner:
                     close_ids = await self._cached_tokenize(envelope.close)
             boundary_ids = await self._cached_tokenize(continuation.boundary)
             close_pos = _find_subsequence(gen_ids, close_ids) if close_ids else -1
+            initial_close_pos = close_pos
             search_start = close_pos + len(close_ids) if close_pos >= 0 else 0
             if boundary_ids and (not close_ids or close_pos >= 0):
                 if _find_subsequence(gen_ids[search_start:], boundary_ids) >= 0:
@@ -1057,6 +1062,21 @@ class SnapshotForkRunner:
             ),
             self.max_draft_tokens,
         )
+        raw_additional_cap = options.get("additional_call_max_tokens")
+        if raw_additional_cap is None:
+            effective_additional_call_max_tokens = self.additional_call_max_tokens
+        else:
+            try:
+                effective_additional_call_max_tokens = int(raw_additional_cap)
+            except (TypeError, ValueError) as error:
+                raise TypeError("additional_call_max_tokens must be an integer") from error
+            if effective_additional_call_max_tokens < 0:
+                raise ValueError("additional_call_max_tokens must be non-negative")
+        if effective_additional_call_max_tokens > 0:
+            effective_additional_call_max_tokens = min(
+                effective_additional_call_max_tokens,
+                effective_max_draft_tokens,
+            )
         inner_prefix = (
             continuation.decoder_prefix[len(continuation.boundary) :].lstrip()
             if continuation.boundary
@@ -1087,13 +1107,7 @@ class SnapshotForkRunner:
                         raise ControlRequestClosedError(
                             f"self-speculation request {request_id!r} closed"
                         )
-                    if (
-                        decoded
-                        and max_calls is not None
-                        and len(decoded) < max_calls
-                        and boundary_ids
-                        and len(live_gen_ids) > last_checked_actor_gen_len
-                    ):
+                    if len(live_gen_ids) > last_checked_actor_gen_len:
                         last_checked_actor_gen_len = len(live_gen_ids)
                         live_close_pos = (
                             _find_subsequence(live_gen_ids, close_ids)
@@ -1105,11 +1119,29 @@ class SnapshotForkRunner:
                             if live_close_pos >= 0
                             else 0
                         )
-                        if (not close_ids or live_close_pos >= 0) and _find_subsequence(
-                            live_gen_ids[live_search_start:], boundary_ids
-                        ) >= 0:
-                            stopped_early = True
-                            break
+                        actor_entered_boundary = bool(
+                            boundary_ids
+                            and (not close_ids or live_close_pos >= 0)
+                            and _find_subsequence(
+                                live_gen_ids[live_search_start:], boundary_ids
+                            )
+                            >= 0
+                        )
+                        actor_exited_reasoning = bool(
+                            close_ids
+                            and initial_close_pos < 0
+                            and live_close_pos >= 0
+                        )
+                        if decoded:
+                            if (max_calls is None or len(decoded) < max_calls) and (
+                                actor_entered_boundary or actor_exited_reasoning
+                            ):
+                                stopped_early = True
+                                break
+                        elif actor_entered_boundary:
+                            raise ControlRequestClosedError(
+                                "self-speculation fork superseded by actor tool call"
+                            )
                 if first_chunk_ms is None:
                     first_chunk_ms = (time.perf_counter() - fork_built_at) * 1000
                 output_chunks += int(chunk.has_output)
@@ -1156,8 +1188,14 @@ class SnapshotForkRunner:
                             or trailing_tokens >= 3
                         )
                     )
+                    exceeded_additional_call_budget = (
+                        effective_additional_call_max_tokens > 0
+                        and (max_calls is None or len(decoded) < max_calls)
+                        and trailing_tokens >= effective_additional_call_max_tokens
+                    )
                     if (
                         reached_max_calls
+                        or exceeded_additional_call_budget
                         or decoded_tokens >= effective_max_draft_tokens
                         or _trailing_exited_tool_calls(
                             trailing_after_call,
