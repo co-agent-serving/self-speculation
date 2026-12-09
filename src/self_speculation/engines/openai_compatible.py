@@ -104,21 +104,20 @@ def _tool_deltas(delta: Mapping[str, Any]) -> tuple[ToolCallDelta, ...]:
 def _completion_logprobs(value: Any) -> tuple[TokenLogprob, ...]:
     if not isinstance(value, Mapping):
         return ()
-    tokens = list(value.get("tokens") or ())
-    token_logprobs = list(value.get("token_logprobs") or ())
-    top_logprobs = list(value.get("top_logprobs") or ())
-    result: list[TokenLogprob] = []
-    for index, token in enumerate(tokens):
-        logprob = token_logprobs[index] if index < len(token_logprobs) else None
-        top = top_logprobs[index] if index < len(top_logprobs) else {}
-        result.append(
-            TokenLogprob(
-                token=str(token),
-                logprob=logprob,
-                top_logprobs=dict(top) if isinstance(top, Mapping) else {},
-            )
+    tokens = value.get("tokens")
+    if not tokens:
+        return ()
+    token_logprobs = value.get("token_logprobs") or ()
+    top_logprobs = value.get("top_logprobs") or ()
+    n_lp, n_top = len(token_logprobs), len(top_logprobs)
+    return tuple(
+        TokenLogprob(
+            token=str(token),
+            logprob=token_logprobs[i] if i < n_lp else None,
+            top_logprobs=dict(top) if i < n_top and isinstance((top := top_logprobs[i]), Mapping) else {},
         )
-    return tuple(result)
+        for i, token in enumerate(tokens)
+    )
 
 
 def _chat_logprobs(value: Any) -> tuple[TokenLogprob, ...]:
@@ -288,19 +287,10 @@ class OpenAICompatibleEngine:
 
     def _chunk(self, payload: Mapping[str, Any]) -> StreamChunk | None:
         choices = payload.get("choices") or ()
-        choice: Mapping[str, Any] | None = None
-        if len(choices) == 1:
-            first = choices[0]
-            if isinstance(first, Mapping) and int(first.get("index", 0)) == self.choice_index:
-                choice = first
-        elif choices:
-            for item in choices:
-                if (
-                    isinstance(item, Mapping)
-                    and int(item.get("index", 0)) == self.choice_index
-                ):
-                    choice = item
-                    break
+        choice = next(
+            (item for item in choices if isinstance(item, Mapping) and int(item.get("index", 0)) == self.choice_index),
+            None,
+        )
         usage = _usage(payload.get("usage"))
         if choice is None:
             return StreamChunk(usage=usage, raw=payload) if usage else None
