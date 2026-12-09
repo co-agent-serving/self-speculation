@@ -585,7 +585,7 @@ class SnapshotForkRunner:
     token_decoder: Any = None
     max_cached_bases: int = 256
     prewarm_wait_s: float = 0.0
-    additional_call_max_tokens: int = 96
+    additional_call_max_tokens: int = 0
     _base_cache: dict[tuple[str, str], tuple[InferenceRequest, Any, str]] = field(
         default_factory=dict, init=False, repr=False
     )
@@ -983,7 +983,6 @@ class SnapshotForkRunner:
         used_exact_token_ids = False
         close_ids: tuple[int, ...] = ()
         boundary_ids: tuple[int, ...] = ()
-        initial_close_pos = -1
         last_checked_actor_gen_len = 0
         if actor_prompt_ids is not None:
             gen_ids = list(self._actor_generated_token_ids.get(request_id) or ())
@@ -1001,7 +1000,6 @@ class SnapshotForkRunner:
                     close_ids = await self._cached_tokenize(envelope.close)
             boundary_ids = await self._cached_tokenize(continuation.boundary)
             close_pos = _find_subsequence(gen_ids, close_ids) if close_ids else -1
-            initial_close_pos = close_pos
             search_start = close_pos + len(close_ids) if close_pos >= 0 else 0
             if boundary_ids and (not close_ids or close_pos >= 0):
                 if _find_subsequence(gen_ids[search_start:], boundary_ids) >= 0:
@@ -1107,7 +1105,12 @@ class SnapshotForkRunner:
                         raise ControlRequestClosedError(
                             f"self-speculation request {request_id!r} closed"
                         )
-                    if len(live_gen_ids) > last_checked_actor_gen_len:
+                    if (
+                        decoded
+                        and (max_calls is None or len(decoded) < max_calls)
+                        and boundary_ids
+                        and len(live_gen_ids) > last_checked_actor_gen_len
+                    ):
                         last_checked_actor_gen_len = len(live_gen_ids)
                         live_close_pos = (
                             _find_subsequence(live_gen_ids, close_ids)
@@ -1119,29 +1122,11 @@ class SnapshotForkRunner:
                             if live_close_pos >= 0
                             else 0
                         )
-                        actor_entered_boundary = bool(
-                            boundary_ids
-                            and (not close_ids or live_close_pos >= 0)
-                            and _find_subsequence(
-                                live_gen_ids[live_search_start:], boundary_ids
-                            )
-                            >= 0
-                        )
-                        actor_exited_reasoning = bool(
-                            close_ids
-                            and initial_close_pos < 0
-                            and live_close_pos >= 0
-                        )
-                        if decoded:
-                            if (max_calls is None or len(decoded) < max_calls) and (
-                                actor_entered_boundary or actor_exited_reasoning
-                            ):
-                                stopped_early = True
-                                break
-                        elif actor_entered_boundary:
-                            raise ControlRequestClosedError(
-                                "self-speculation fork superseded by actor tool call"
-                            )
+                        if (not close_ids or live_close_pos >= 0) and _find_subsequence(
+                            live_gen_ids[live_search_start:], boundary_ids
+                        ) >= 0:
+                            stopped_early = True
+                            break
                 if first_chunk_ms is None:
                     first_chunk_ms = (time.perf_counter() - fork_built_at) * 1000
                 output_chunks += int(chunk.has_output)

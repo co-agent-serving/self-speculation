@@ -1890,30 +1890,23 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
             await plane.fork(register_live("actor-live-3"))
         self.assertEqual(chunks_yielded, 1)
 
-        # Case 4: Actor exits reasoning (</think>) after Call #1 -> early-returns [Call #1] before <tool_call>.
-        mode = "reasoning_closed"
+        # Case 4: Actor enters <tool_call> before Call #1 completes -> finishes Call #1 so D3/speculation still benefit.
+        mode = "boundary_before_call"
         chunks_yielded = 0
         receipt4 = await plane.fork(register_live("actor-live-4"))
         calls4 = receipt4.details["bundle"]["candidates"][0]["tool_calls"]
         self.assertEqual([c["name"] for c in calls4], ["read"])
         self.assertEqual(chunks_yielded, 2)
 
-        # Case 5: Actor enters <tool_call> before any call is decoded -> aborts immediately.
-        mode = "boundary_before_call"
-        chunks_yielded = 0
-        with self.assertRaisesRegex(ControlRequestClosedError, "superseded by actor tool call"):
-            await plane.fork(register_live("actor-live-5"))
-        self.assertEqual(chunks_yielded, 1)
-
-        # Case 6: Long Call #2 exceeds additional_call_max_tokens -> early-returns [Call #1] with exact logprobs.
+        # Case 5: Opt-in additional_call_max_tokens caps long Call #2 and returns [Call #1] with exact logprobs.
         mode = "long_call2"
         chunks_yielded = 0
-        payload6 = register_live("actor-live-6")
-        payload6["options"]["additional_call_max_tokens"] = 4
-        receipt6 = await plane.fork(payload6)
-        cand6 = receipt6.details["bundle"]["candidates"][0]
-        self.assertEqual([c["name"] for c in cand6["tool_calls"]], ["read"])
-        self.assertEqual(cand6["fork"]["logprobs"]["token_count"], 3)
+        payload5 = register_live("actor-live-5")
+        payload5["options"]["additional_call_max_tokens"] = 4
+        receipt5 = await plane.fork(payload5)
+        cand5 = receipt5.details["bundle"]["candidates"][0]
+        self.assertEqual([c["name"] for c in cand5["tool_calls"]], ["read"])
+        self.assertEqual(cand5["fork"]["logprobs"]["token_count"], 3)
         self.assertEqual(chunks_yielded, 3)
 
 
