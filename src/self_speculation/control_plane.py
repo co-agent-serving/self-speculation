@@ -52,6 +52,9 @@ MAX_PREWARM_WAIT_SECONDS = 4.0
 ACTOR_PROMPT_TAIL_TOKENS = 24
 MAX_TRAILING_TOKENS_AFTER_CALL = 3
 CANDIDATE_ID_HASH_LENGTH = 16
+MAX_CACHED_BOUNDARIES = 64
+MAX_CACHED_TOKEN_SEQUENCES = 256
+DEFAULT_MAX_GENERATED_TOKENS = 131072
 
 
 class ControlRequestClosedError(RuntimeError):
@@ -300,7 +303,7 @@ class CandidateBundleBuilder:
                 draft = await builder.build_for_request(
                     (call,), request_id=request_id, prompt_token_count=prompt_token_count, metadata=metadata
                 )
-                if resolved_boundary is not None and draft.boundary and draft.boundary.token_ids and len(self._boundary_cache) < 64:
+                if resolved_boundary is not None and draft.boundary and draft.boundary.token_ids and len(self._boundary_cache) < MAX_CACHED_BOUNDARIES:
                     self._boundary_cache[resolved_boundary] = draft.boundary.token_ids
                 if cache_key is not None:
                     self._draft_cache.pop(cache_key, None)
@@ -479,7 +482,7 @@ class SnapshotForkRunner:
         entry = self._actors.get(normalized)
         if entry is None or (entry.prompt_ids is None and entry.request is None):
             return False
-        cap = self.engine.capabilities.max_context_tokens or 131072
+        cap = self.engine.capabilities.max_context_tokens or DEFAULT_MAX_GENERATED_TOKENS
         if len(entry.generated_ids) < cap:
             entry.generated_ids.extend(int(t) for t in token_ids[: cap - len(entry.generated_ids)])
         self._wake_prewarm(entry)
@@ -522,7 +525,7 @@ class SnapshotForkRunner:
         if inspect.isawaitable(encoded):
             encoded = await encoded
         result = tuple(int(item) for item in encoded)
-        if len(self._token_seq_cache) < 256:
+        if len(self._token_seq_cache) < MAX_CACHED_TOKEN_SEQUENCES:
             self._token_seq_cache[text] = result
         return result
 
