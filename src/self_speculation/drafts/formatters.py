@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import json
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
 from html import escape
 from typing import Any
 
-from ..models import ToolCall
+from ..models import ToolCall, json_dumps_bytes
 from .base import DraftBoundary
 
 
@@ -35,35 +34,23 @@ class ToolCallFormatterRegistry:
     def __init__(self) -> None:
         self._formatters: OrderedDict[str, ToolCallFormatter] = OrderedDict()
 
-    def register(
-        self,
-        name: str,
-        formatter: ToolCallFormatter,
-        *,
-        replace: bool = False,
-    ) -> None:
-        normalized = name.strip().lower()
-        if not normalized:
+    def register(self, name: str, formatter: ToolCallFormatter, *, replace: bool = False) -> None:
+        if not (normalized := name.strip().lower()):
             raise FormatterRegistrationError("formatter name must not be empty")
         if not callable(formatter):
             raise FormatterRegistrationError("formatter must be callable")
         if normalized in self._formatters and not replace:
-            raise FormatterRegistrationError(
-                f"formatter {normalized!r} is already registered"
-            )
+            raise FormatterRegistrationError(f"formatter {normalized!r} is already registered")
         self._formatters[normalized] = formatter
 
     def names(self) -> tuple[str, ...]:
         return tuple(self._formatters)
 
     def formatter(self, name: str) -> ToolCallFormatter:
-        normalized = name.strip().lower()
         try:
-            return self._formatters[normalized]
+            return self._formatters[name.strip().lower()]
         except KeyError as error:
-            raise FormatterRegistrationError(
-                f"unknown tool-call formatter {name!r}"
-            ) from error
+            raise FormatterRegistrationError(f"unknown tool-call formatter {name!r}") from error
 
     def format(self, name: str, calls: tuple[ToolCall, ...]) -> str:
         return self.formatter(name)(calls)
@@ -93,7 +80,7 @@ def tool_call_syntax(format_name: str) -> ToolCallSyntax:
 
 
 def _json(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    return json_dumps_bytes(value).decode("utf-8")
 
 
 def _json_call(call: ToolCall) -> dict[str, Any]:
@@ -101,21 +88,19 @@ def _json_call(call: ToolCall) -> dict[str, Any]:
 
 
 def _qwen_function(call: ToolCall, *, xml_escape: bool = True) -> str:
-    esc = (lambda s: escape(s, quote=False)) if xml_escape else (lambda s: s)
-    arguments = call.arguments if isinstance(call.arguments, dict) else {"value": call.arguments}
+    args = call.arguments if isinstance(call.arguments, dict) else {"value": call.arguments}
     if xml_escape:
-        parts = [f"<function={esc(call.name)}>"]
-        for key, value in arguments.items():
-            rendered = value if isinstance(value, str) else _json(value)
-            parts.append(f"\n<parameter={esc(str(key))}>\n{esc(rendered)}\n</parameter>")
-        parts.append("\n</function>")
-        return "".join(parts)
-    parts = [f"<function={call.name}>\n"]
-    for key, value in arguments.items():
-        rendered = value if isinstance(value, str) else _json(value)
-        parts.append(f"<parameter={key}>\n{rendered}\n</parameter>\n")
-    parts.append("</function>\n")
-    return "".join(parts)
+        esc = lambda s: escape(s, quote=False)
+        body = "".join(
+            f"\n<parameter={esc(str(k))}>\n{esc(v if isinstance(v, str) else _json(v))}\n</parameter>"
+            for k, v in args.items()
+        )
+        return f"<function={esc(call.name)}>{body}\n</function>"
+    body = "".join(
+        f"<parameter={k}>\n{v if isinstance(v, str) else _json(v)}\n</parameter>\n"
+        for k, v in args.items()
+    )
+    return f"<function={call.name}>\n{body}</function>\n"
 
 
 def _dsml_invoke(call: ToolCall) -> str:

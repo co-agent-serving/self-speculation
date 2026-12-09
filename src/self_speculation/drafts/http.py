@@ -22,49 +22,26 @@ def _httpx() -> Any:
     try:
         import httpx
     except ImportError as error:  # pragma: no cover - exercised without the extra
-        raise ImportError(
-            "HTTPDraftFeedback requires: pip install 'self-speculation[http]'"
-        ) from error
+        raise ImportError("HTTPDraftFeedback requires: pip install 'self-speculation[http]'") from error
     return httpx
-
-
-def _boundary_payload(draft: DraftRequest) -> dict[str, Any] | None:
-    if draft.boundary is None:
-        return None
-    return {
-        "text": draft.boundary.text,
-        "token_ids": list(draft.boundary.token_ids),
-    }
 
 
 def _draft_payload(draft: DraftRequest) -> dict[str, Any]:
     return {
         "text": draft.text,
         "token_ids": list(draft.token_ids),
-        "boundary": _boundary_payload(draft),
+        "boundary": None if draft.boundary is None else {"text": draft.boundary.text, "token_ids": list(draft.boundary.token_ids)},
         "prompt_token_count": draft.prompt_token_count,
         "tool_calls": [
-            {
-                "name": call.name,
-                "arguments": call.arguments,
-                "id": call.call_id,
-                "index": call.index,
-                "format": call.format,
-                "raw": call.raw,
-            }
-            for call in draft.tool_calls
+            {"name": c.name, "arguments": c.arguments, "id": c.call_id, "index": c.index, "format": c.format, "raw": c.raw}
+            for c in draft.tool_calls
         ],
         "metadata": dict(draft.metadata),
     }
 
 
 class HTTPDraftFeedback:
-    """Replace request-scoped draft candidates through a sidecar.
-
-    The default contract is ``POST /drafts`` followed by
-    ``DELETE /drafts/{request_id}``. Subclasses can override payload methods for
-    an engine-specific wire format without changing the controller.
-    """
+    """Replace request-scoped draft candidates through a sidecar."""
 
     def __init__(
         self,
@@ -86,42 +63,29 @@ class HTTPDraftFeedback:
         if not clear_method.strip():
             raise ValueError("clear_method must not be empty")
         module = _httpx()
-        self.base_url = base_url.rstrip("/")
-        self.submit_path = submit_path
-        self.clear_path = clear_path
-        self.clear_method = clear_method.upper()
-        self.api_key = api_key
+        self.base_url, self.submit_path, self.clear_path = base_url.rstrip("/"), submit_path, clear_path
+        self.clear_method, self.api_key, self.timeout, self.name = clear_method.upper(), api_key, timeout, name
         self.headers = dict(headers or {})
-        self.timeout = timeout
-        self.name = name
-        self._client = client or module.AsyncClient(
-            limits=module.Limits(
-                max_connections=64,
-                max_keepalive_connections=32,
-            )
-        )
+        self._base_headers = dict(self.headers)
+        if self.api_key and "Authorization" not in self._base_headers:
+            self._base_headers["Authorization"] = f"Bearer {self.api_key}"
+        self._json_headers = {**self._base_headers}
+        self._json_headers.setdefault("Content-Type", "application/json")
+        self._submit_url = self.base_url + self.submit_path
+        self._client = client or module.AsyncClient(limits=module.Limits(max_connections=64, max_keepalive_connections=32))
         self._owns_client = client is None
 
     def _headers(self) -> dict[str, str]:
-        headers = dict(self.headers)
-        if self.api_key and "Authorization" not in headers:
-            headers["Authorization"] = f"Bearer {self.api_key}"
-        return headers
+        return dict(self._base_headers)
 
     def submit_payload(self, bundle: DraftBundle) -> Mapping[str, Any]:
-        return {
-            "request_id": bundle.request_id,
-            "drafts": [_draft_payload(draft) for draft in bundle.drafts],
-            "metadata": dict(bundle.metadata),
-        }
+        return {"request_id": bundle.request_id, "drafts": [_draft_payload(d) for d in bundle.drafts], "metadata": dict(bundle.metadata)}
 
     def clear_payload(self, request_id: str) -> Mapping[str, Any] | None:
         return None
 
     def _url(self, path: str, request_id: str | None = None) -> str:
-        if request_id is not None:
-            path = path.replace("{request_id}", quote(request_id, safe=""))
-        return self.base_url + path
+        return self.base_url + (path if request_id is None else path.replace("{request_id}", quote(request_id, safe="")))
 
     @staticmethod
     def _response_payload(response: "httpx.Response") -> Any:
@@ -131,19 +95,16 @@ class HTTPDraftFeedback:
             payload = json_loads(response.content)
         except ValueError as error:
             raise DraftFeedbackHTTPError("draft sidecar returned invalid JSON") from error
-        if isinstance(payload, Mapping):
-            status = str(payload.get("status", "")).lower()
-            if payload.get("error") or status in {"error", "failed", "failure"}:
-                raise DraftFeedbackHTTPError(str(payload.get("error") or payload))
+        if isinstance(payload, Mapping) and (payload.get("error") or str(payload.get("status", "")).lower() in {"error", "failed", "failure"}):
+            raise DraftFeedbackHTTPError(str(payload.get("error") or payload))
         return payload
 
     async def submit(self, bundle: DraftBundle) -> DraftReceipt:
-        headers = self._headers()
-        headers.setdefault("Content-Type", "application/json")
+        payload = self.submit_payload(bundle)
         response = await self._client.post(
-            self._url(self.submit_path),
-            content=json_dumps_bytes(dict(self.submit_payload(bundle))),
-            headers=headers,
+            self._submit_url,
+            content=json_dumps_bytes(payload if type(payload) is dict else dict(payload)),
+            headers=self._json_headers,
             timeout=self.timeout,
         )
         response.raise_for_status()
@@ -151,14 +112,11 @@ class HTTPDraftFeedback:
 
     async def clear(self, request_id: str) -> DraftVerificationOutcome | None:
         payload = self.clear_payload(request_id)
-        headers = self._headers()
-        request_kwargs: dict[str, Any] = {"headers": headers, "timeout": self.timeout}
+        request_kwargs: dict[str, Any] = {"headers": self._base_headers, "timeout": self.timeout}
         if payload is not None:
-            headers.setdefault("Content-Type", "application/json")
-            request_kwargs["content"] = json_dumps_bytes(dict(payload))
-        response = await self._client.request(
-            self.clear_method, self._url(self.clear_path, request_id), **request_kwargs
-        )
+            request_kwargs["headers"] = self._json_headers
+            request_kwargs["content"] = json_dumps_bytes(payload if type(payload) is dict else dict(payload))
+        response = await self._client.request(self.clear_method, self._url(self.clear_path, request_id), **request_kwargs)
         response.raise_for_status()
         response_payload = self._response_payload(response)
         verification = response_payload.get("verification") if isinstance(response_payload, Mapping) else None

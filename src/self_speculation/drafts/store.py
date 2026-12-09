@@ -17,26 +17,17 @@ from .base import (
 BoundaryTokenizer = Callable[[str], Sequence[int]]
 
 
-def _slice_ints(
-    sequence: Sequence[int], start: int, stop: int, *, offset: int = 0
-) -> Sequence[int]:
+def _slice_ints(sequence: Sequence[int], start: int, stop: int, *, offset: int = 0) -> Sequence[int]:
     lo, hi = start - offset, stop - offset
     if lo >= hi:
         return ()
     if callable(getattr(sequence, "tolist", None)):
         return sequence[lo:hi].tolist()
-    if isinstance(sequence, (list, tuple)):
-        return sequence[lo:hi]
-    return [int(sequence[i]) for i in range(lo, hi)]
+    return sequence[lo:hi] if isinstance(sequence, (list, tuple)) else [int(sequence[i]) for i in range(lo, hi)]
 
 
 def _last_subsequence(
-    sequence: Sequence[int],
-    needle: Sequence[int],
-    *,
-    start: int = 0,
-    end: int | None = None,
-    offset: int = 0,
+    sequence: Sequence[int], needle: Sequence[int], *, start: int = 0, end: int | None = None, offset: int = 0
 ) -> int | None:
     needle_len = len(needle)
     stop = offset + len(sequence) if end is None else end
@@ -48,20 +39,15 @@ def _last_subsequence(
         return None
     last_target, last_off = needle[-1], needle_len - 1
     for rel in range(win_len - needle_len, -1, -1):
-        if window[rel + last_off] != last_target:
-            continue
-        if last_off == 0 or all(window[rel + k] == needle[k] for k in range(last_off)):
+        if window[rel + last_off] == last_target and (
+            last_off == 0 or all(window[rel + k] == needle[k] for k in range(last_off))
+        ):
             return start + rel
     return None
 
 
 def _common_prefix_slice(
-    sequence: Sequence[int],
-    start: int,
-    length: int,
-    candidate: tuple[int, ...],
-    *,
-    offset: int = 0,
+    sequence: Sequence[int], start: int, length: int, candidate: tuple[int, ...], *, offset: int = 0
 ) -> int:
     limit = min(length, len(candidate))
     if limit <= 0:
@@ -248,14 +234,11 @@ class BoundaryDraftStore:
                     DraftVerificationStep(int(row[0]), int(row[1]), c_idx, c_id, c_ids, c_sources)
                 )
             if len(counters) >= 8:
-                self._injections += int(counters[0])
-                self._proposed_tokens += int(counters[1])
-                self._divergent_drafts += int(counters[2])
-                self._stale_drafts += int(counters[3])
-                self._fallback_injections += int(counters[4])
-                self._resolved_proposals += int(counters[5])
-                self._accepted_draft_tokens += int(counters[6])
-                self._rejected_draft_tokens += int(counters[7])
+                for i, attr in enumerate((
+                    "_injections", "_proposed_tokens", "_divergent_drafts", "_stale_drafts",
+                    "_fallback_injections", "_resolved_proposals", "_accepted_draft_tokens", "_rejected_draft_tokens",
+                )):
+                    setattr(self, attr, getattr(self, attr) + int(counters[i]))
 
     def _boundary_tokens(self, draft: DraftRequest) -> tuple[int, ...]:
         if draft.boundary is None:
@@ -276,25 +259,15 @@ class BoundaryDraftStore:
             raise ValueError("engine-side draft feedback requires prompt_token_count")
         token_ids = tuple(int(t) for t in draft.token_ids)
         raw_cid = draft.metadata.get("candidate_id")
-        candidate_id = str(raw_cid).strip() if raw_cid is not None else None
-        if candidate_id == "":
-            candidate_id = None
-        candidate_ids = tuple(
-            dict.fromkeys(
-                v
-                for v in (
-                    *((candidate_id,) if candidate_id is not None else ()),
-                    *_metadata_strings(draft.metadata.get("candidate_ids")),
-                )
-            )
-        )
-        identity: tuple[object, ...] = (
-            ("id", candidate_id) if candidate_id is not None else ("tokens", token_ids, boundary_tokens)
-        )
+        candidate_id = (str(raw_cid).strip() or None) if raw_cid is not None else None
+        candidate_ids = tuple(dict.fromkeys((
+            *((candidate_id,) if candidate_id is not None else ()),
+            *_metadata_strings(draft.metadata.get("candidate_ids")),
+        )))
+        identity: tuple[object, ...] = ("id", candidate_id) if candidate_id is not None else ("tokens", token_ids, boundary_tokens)
         return _CandidateDraft(
-            token_ids=token_ids, boundary_token_ids=boundary_tokens,
-            prompt_token_count=draft.prompt_token_count, identity=identity,
-            candidate_id=candidate_id, candidate_ids=candidate_ids,
+            token_ids=token_ids, boundary_token_ids=boundary_tokens, prompt_token_count=draft.prompt_token_count,
+            identity=identity, candidate_id=candidate_id, candidate_ids=candidate_ids,
             sources=_metadata_strings(draft.metadata.get("sources")),
         )
 
