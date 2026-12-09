@@ -31,18 +31,10 @@ def tokenize(text: str) -> list[int]:
 
 
 class FakeFeedback:
-    def __init__(
-        self,
-        *,
-        fail_status: int | None = None,
-        gate: asyncio.Event | None = None,
-        verification: DraftVerificationOutcome | None = None,
-    ) -> None:
+    def __init__(self, *, fail_status: int | None = None, gate: asyncio.Event | None = None, verification: DraftVerificationOutcome | None = None) -> None:
         self.submitted: list[DraftBundle] = []
         self.cleared: list[str] = []
-        self.fail_status = fail_status
-        self.gate = gate
-        self.verification = verification
+        self.fail_status, self.gate, self.verification = fail_status, gate, verification
         self.started = asyncio.Event()
 
     async def submit(self, bundle: DraftBundle) -> DraftReceipt:
@@ -55,8 +47,7 @@ class FakeFeedback:
             raise err
         self.submitted.append(bundle)
         return DraftReceipt(
-            request_id=bundle.request_id,
-            registered=True,
+            request_id=bundle.request_id, registered=True,
             draft_token_count=max((len(d.token_ids) for d in bundle.drafts), default=0),
             details={"candidate_count": len(bundle.drafts)},
         )
@@ -69,36 +60,18 @@ class FakeFeedback:
 class FakeEngine:
     name = "fake-engine"
 
-    def __init__(
-        self,
-        chunks: Sequence[StreamChunk] | None = None,
-        *,
-        capabilities: EngineCapabilities | None = None,
-        gate: asyncio.Event | None = None,
-        on_chunk: object | None = None,
-    ) -> None:
+    def __init__(self, chunks: Sequence[StreamChunk] | None = None, *, capabilities: EngineCapabilities | None = None, gate: asyncio.Event | None = None, on_chunk: object | None = None) -> None:
         self.capabilities = capabilities or EngineCapabilities(
-            prompt=True,
-            chat=True,
-            logprobs=True,
-            prefix_cache=True,
-            cache_read_reporting=True,
-            stop_str_in_output=True,
+            prompt=True, chat=True, logprobs=True, prefix_cache=True, cache_read_reporting=True, stop_str_in_output=True,
         )
         self.chunks = list(chunks) if chunks is not None else [
             StreamChunk(
-                text='read","arguments":{"path":"a.txt"}}\n</tool_call>',
-                token_ids=(1, 2, 3, 4),
+                text='read","arguments":{"path":"a.txt"}}\n</tool_call>', token_ids=(1, 2, 3, 4),
                 logprobs=(TokenLogprob("read", -0.1), TokenLogprob("a.txt", -0.2)),
-                finish_reason="stop",
-                usage={"cache_read_tokens": 12, "prompt_tokens": 20},
+                finish_reason="stop", usage={"cache_read_tokens": 12, "prompt_tokens": 20},
             )
         ]
-        self.gate = gate
-        self.on_chunk = on_chunk
-        self.requests: list[InferenceRequest] = []
-        self.started = asyncio.Event()
-        self.closed = False
+        self.gate, self.on_chunk, self.requests, self.started, self.closed = gate, on_chunk, [], asyncio.Event(), False
 
     async def stream(self, request: InferenceRequest) -> AsyncIterator[StreamChunk]:
         self.requests.append(request)
@@ -117,7 +90,6 @@ class FakeEngine:
 class CandidateBundleBuilderTest(unittest.IsolatedAsyncioTestCase):
     async def test_builds_caches_and_resolves_profiles(self) -> None:
         calls = 0
-
         def counting_tok(text: str) -> list[int]:
             nonlocal calls
             calls += 1
@@ -125,21 +97,12 @@ class CandidateBundleBuilderTest(unittest.IsolatedAsyncioTestCase):
 
         builder = CandidateBundleBuilder(counting_tok, max_candidates=2, max_draft_tokens=64)
         payload = {
-            "request_id": "req-1",
-            "actor_profile": "qwen4_xml",
-            "candidates": [
-                {
-                    "id": "cand-a",
-                    "sources": ["pattern-aware"],
-                    "action_identity": {
-                        "version": 1,
-                        "predicted_action_id": "cand-a",
-                        "execution_action_id": "cand-a",
-                        "projected": False,
-                    },
-                    "tool_call": {"name": "read", "arguments": {"path": "a.txt"}},
-                }
-            ],
+            "request_id": "req-1", "actor_profile": "qwen4_xml",
+            "candidates": [{
+                "id": "cand-a", "sources": ["pattern-aware"],
+                "action_identity": {"version": 1, "predicted_action_id": "cand-a", "execution_action_id": "cand-a", "projected": False},
+                "tool_call": {"name": "read", "arguments": {"path": "a.txt"}},
+            }],
         }
         b1 = await builder.build(payload)
         first_calls = calls
@@ -150,50 +113,21 @@ class CandidateBundleBuilderTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("<function=read>", b1.drafts[0].text)
 
         dsml = await builder.build({
-            "request_id": "req-2",
-            "actor_profile": "auto",
-            "model": {"id": "deepseek-ai/DeepSeek-V4"},
+            "request_id": "req-2", "actor_profile": "auto", "model": {"id": "deepseek-ai/DeepSeek-V4"},
             "candidates": [{"id": "c", "tool_call": {"name": "read", "arguments": {"path": "x"}}}],
         })
         self.assertEqual(dsml.drafts[0].metadata["profile"]["profile"]["id"], "deepseek_v4_dsml")
-
         with self.assertRaisesRegex(ValueError, "boundary must match"):
             await builder.build({**payload, "boundary": "<wrong>"})
         with self.assertRaisesRegex(ValueError, "exceeds"):
-            await builder.build({
-                "request_id": "req-3",
-                "candidates": [
-                    {"tool_call": {"name": "a", "arguments": {}}},
-                    {"tool_call": {"name": "b", "arguments": {}}},
-                    {"tool_call": {"name": "c", "arguments": {}}},
-                ],
-            })
+            await builder.build({"request_id": "req-3", "candidates": [{"tool_call": {"name": n, "arguments": {}}} for n in "abc"]})
 
 
 class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
-    def _plane(
-        self,
-        engine: FakeEngine,
-        feedback: FakeFeedback | None = None,
-        *,
-        max_draft_tokens: int = 128,
-        max_self_drafts: int = 2,
-        prewarm_wait_s: float = 0.0,
-        token_decoder=None,
-    ) -> tuple[SelfSpeculationControlPlane, FakeFeedback]:
+    def _plane(self, engine: FakeEngine, feedback: FakeFeedback | None = None, *, max_draft_tokens: int = 128, max_self_drafts: int = 2, prewarm_wait_s: float = 0.0, token_decoder=None) -> tuple[SelfSpeculationControlPlane, FakeFeedback]:
         fb = feedback or FakeFeedback()
-        runner = SnapshotForkRunner(
-            engine=engine,
-            tokenizer=tokenize,
-            max_draft_tokens=max_draft_tokens,
-            prewarm_wait_s=prewarm_wait_s,
-            token_decoder=token_decoder,
-        )
-        plane = SelfSpeculationControlPlane(
-            fb, CandidateBundleBuilder(tokenize, max_draft_tokens=max_draft_tokens),
-            fork_runner=runner, max_self_drafts=max_self_drafts,
-        )
-        return plane, fb
+        runner = SnapshotForkRunner(engine=engine, tokenizer=tokenize, max_draft_tokens=max_draft_tokens, prewarm_wait_s=prewarm_wait_s, token_decoder=token_decoder)
+        return SelfSpeculationControlPlane(fb, CandidateBundleBuilder(tokenize, max_draft_tokens=max_draft_tokens), fork_runner=runner, max_self_drafts=max_self_drafts), fb
 
     async def test_merges_dedups_and_installs_http_routes(self) -> None:
         engine = FakeEngine()
@@ -352,11 +286,16 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
                 yield StreamChunk(text=text, token_ids=(1, 2), finish_reason="stop", usage={"cache_read_tokens": 10})
 
         plane_prior, fb_prior = self._plane(MultiCallEngine(), max_self_drafts=2)
+        await plane_prior.submit_candidates({
+            "request_id": "p",
+            "candidates": [{"id": "ext", "sources": ["drafter"], "tool_call": {"name": "read", "arguments": {"path": "ext.txt"}}}],
+        })
         await plane_prior.fork({"request_id": "p", "context": {"prompt": "x"}, "snapshot": {"generated_text": "", "attempt": 1}})
         await plane_prior.fork({"request_id": "p", "context": {"prompt": "x"}, "snapshot": {"generated_text": "y", "attempt": 2}})
-        self.assertEqual(len(fb_prior.submitted[-1].drafts), 2)
+        self.assertEqual(len(fb_prior.submitted[-1].drafts), 3)
         self.assertIn("2.txt", fb_prior.submitted[-1].drafts[0].text)
-        self.assertIn("1.txt", fb_prior.submitted[-1].drafts[1].text)
+        self.assertIn("ext.txt", fb_prior.submitted[-1].drafts[1].text)
+        self.assertIn("1.txt", fb_prior.submitted[-1].drafts[2].text)
 
 
 if __name__ == "__main__":

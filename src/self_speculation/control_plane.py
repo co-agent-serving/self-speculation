@@ -1277,11 +1277,16 @@ class SelfSpeculationControlPlane:
         include_prior_self: bool = False,
     ) -> DraftBundle:
         drafts = list(state.external.drafts if state.external is not None else ())
+        self_id = _draft_identity(state.self_draft) if state.self_draft is not None else None
         if state.self_draft is not None:
             drafts.append(state.self_draft)
+        prior_ids: set[tuple[object, ...]] = set()
         if include_prior_self and state.prior_self_drafts:
-            drafts.extend(state.prior_self_drafts)
+            for item in state.prior_self_drafts:
+                prior_ids.add(_draft_identity(item))
+                drafts.append(item)
         distinct: list[DraftRequest] = []
+        identities: list[tuple[object, ...]] = []
         positions: dict[tuple[object, ...], int] = {}
         for draft in drafts:
             identity = _draft_identity(draft)
@@ -1289,12 +1294,25 @@ class SelfSpeculationControlPlane:
             if pos is None:
                 positions[identity] = len(distinct)
                 distinct.append(draft)
+                identities.append(identity)
             else:
                 distinct[pos] = _merge_draft_metadata(distinct[pos], draft)
+        # Prioritize: (0) multi-source consensus, (1) latest thinking-conditioned self-fork,
+        # (2) calibrated external drafts, (3) prior self-forks.
+        order = sorted(
+            range(len(distinct)),
+            key=lambda i: (
+                0 if len(distinct[i].metadata.get("sources") or ()) > 1
+                else 1 if identities[i] == self_id
+                else 3 if identities[i] in prior_ids and not (set(distinct[i].metadata.get("sources") or ()) - {"self-speculation"})
+                else 2,
+                i,
+            ),
+        )
         metadata: dict[str, Any] = {"sources": "unified"}
         if not wait_for_active:
             metadata["wait_for_active"] = False
-        return DraftBundle(request_id=request_id, drafts=tuple(distinct), metadata=metadata)
+        return DraftBundle(request_id=request_id, drafts=tuple(distinct[i] for i in order), metadata=metadata)
 
 
 def install_self_speculation_routes(
