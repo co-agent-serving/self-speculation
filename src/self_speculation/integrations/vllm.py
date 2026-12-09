@@ -623,6 +623,16 @@ def install_vllm_http_routes(
             metadata=dict(payload.get("metadata") or {}),
         )
 
+    async def _guard(coro: Any) -> Any:
+        try:
+            return await coro
+        except (TypeError, ValueError) as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        except VLLMRequestNotActiveError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except VLLMIntegrationError as error:
+            raise HTTPException(status_code=503, detail=str(error)) from error
+
     def receipt_payload(receipt: DraftReceipt) -> dict[str, Any]:
         return {
             "request_id": receipt.request_id,
@@ -633,7 +643,7 @@ def install_vllm_http_routes(
         }
 
     async def submit(payload: dict[str, Any]) -> dict[str, Any]:
-        try:
+        async def _run() -> dict[str, Any]:
             request_id = str(payload.get("request_id") or "")
             raw_drafts = payload.get("drafts")
             if not request_id:
@@ -648,9 +658,7 @@ def install_vllm_http_routes(
             if len(drafts) != len(raw_drafts):
                 raise ValueError("every bundled draft must be an object")
             bundle = DraftBundle(
-                request_id=request_id,
-                drafts=drafts,
-                metadata=dict(payload.get("metadata") or {}),
+                request_id=request_id, drafts=drafts, metadata=dict(payload.get("metadata") or {})
             )
             current_feedback = await feedback()
             wait_for_active = bundle.metadata.get("wait_for_active", True) is not False
@@ -659,53 +667,31 @@ def install_vllm_http_routes(
                 if wait_for_active
                 else await current_feedback.submit(bundle)
             )
-        except (TypeError, ValueError) as error:
-            raise HTTPException(status_code=422, detail=str(error)) from error
-        except VLLMRequestNotActiveError as error:
-            raise HTTPException(status_code=409, detail=str(error)) from error
-        except VLLMIntegrationError as error:
-            raise HTTPException(status_code=503, detail=str(error)) from error
-        return receipt_payload(receipt)
+            return receipt_payload(receipt)
+
+        return await _guard(_run())
 
     async def submit_candidates(payload: dict[str, Any]) -> dict[str, Any]:
-        try:
+        async def _run() -> dict[str, Any]:
             current_feedback, builder = await feedback_and_builder()
             bundle = await builder.build(payload)
-            receipt = await when_request_active(
-                lambda: current_feedback.submit(bundle)
-            )
-        except (TypeError, ValueError) as error:
-            raise HTTPException(status_code=422, detail=str(error)) from error
-        except VLLMRequestNotActiveError as error:
-            raise HTTPException(status_code=409, detail=str(error)) from error
-        except VLLMIntegrationError as error:
-            raise HTTPException(status_code=503, detail=str(error)) from error
-        return receipt_payload(receipt)
+            return receipt_payload(await when_request_active(lambda: current_feedback.submit(bundle)))
+
+        return await _guard(_run())
 
     async def clear(payload: dict[str, Any]) -> dict[str, Any]:
         request_id = str(payload.get("request_id") or "")
         if not request_id:
             raise HTTPException(status_code=422, detail="request_id must not be empty")
-        try:
-            verification = await (await feedback()).clear(request_id)
-        except VLLMIntegrationError as error:
-            raise HTTPException(status_code=503, detail=str(error)) from error
+        verification = await _guard((await feedback()).clear(request_id))
         return {
             "status": "cleared",
             "request_id": request_id,
-            **(
-                {"verification": verification.to_mapping()}
-                if verification is not None
-                else {}
-            ),
+            **({"verification": verification.to_mapping()} if verification is not None else {}),
         }
 
     async def status() -> dict[str, Any]:
-        try:
-            results = await (await feedback()).status()
-        except VLLMIntegrationError as error:
-            raise HTTPException(status_code=503, detail=str(error)) from error
-        return {"status": "ok", "worker_results": results}
+        return {"status": "ok", "worker_results": await _guard((await feedback()).status())}
 
     async def capabilities() -> dict[str, Any]:
         return {
@@ -963,6 +949,18 @@ class VLLMBoundaryOverlay(_VLLMDraftState):
             self._gpu_engine_disabled = True
             return None
 
+    def _sync_gpu(self, *request_ids: str, release: bool = True, all_slots: bool = False) -> None:
+        gpu = self._gpu_engine
+        if gpu is None:
+            return
+        if all_slots:
+            if gpu.has_any_slots():
+                gpu.sync_all_to_store(self.store, release=release)
+            return
+        for rid in request_ids:
+            if rid and gpu.has_slot(rid):
+                gpu.sync_request_to_store(rid, self.store, release=release)
+
     def register_draft_bundle(
         self,
         request_id: str,
@@ -974,44 +972,26 @@ class VLLMBoundaryOverlay(_VLLMDraftState):
         external_request_id: str | None = None,
     ) -> dict[str, Any]:
         with self._alias_lock:
-            gpu = self._gpu_engine
-            if gpu is not None:
-                if gpu.has_slot(request_id):
-                    gpu.sync_request_to_store(request_id, self.store, release=True)
-                external_id = external_request_id or request_id
-                previous = self._request_aliases.get(external_id)
-                if previous is not None and previous != request_id and gpu.has_slot(previous):
-                    gpu.sync_request_to_store(previous, self.store, release=True)
+            previous = self._request_aliases.get(external_request_id or request_id)
+            self._sync_gpu(request_id, previous or "", release=True)
             return super().register_draft_bundle(
-                request_id,
-                draft_token_ids,
-                boundary_token_ids,
-                prompt_token_count,
-                candidate_metadata=candidate_metadata,
-                external_request_id=external_request_id,
+                request_id, draft_token_ids, boundary_token_ids, prompt_token_count,
+                candidate_metadata=candidate_metadata, external_request_id=external_request_id,
             )
 
     def clear_request(self, request_id: str) -> dict[str, Any]:
         with self._alias_lock:
-            gpu = self._gpu_engine
-            if gpu is not None:
-                internal_id = self._request_aliases.get(request_id, request_id)
-                if gpu.has_slot(internal_id):
-                    gpu.sync_request_to_store(internal_id, self.store, release=True)
+            self._sync_gpu(self._request_aliases.get(request_id, request_id), release=True)
             return super().clear_request(request_id)
 
     def clear_all(self) -> dict[str, Any]:
         with self._alias_lock:
-            gpu = self._gpu_engine
-            if gpu is not None and gpu.has_any_slots():
-                gpu.sync_all_to_store(self.store, release=True)
+            self._sync_gpu(release=True, all_slots=True)
             return super().clear_all()
 
     def status(self) -> dict[str, Any]:
         with self._alias_lock:
-            gpu = self._gpu_engine
-            if gpu is not None and gpu.has_any_slots():
-                gpu.sync_all_to_store(self.store, release=False)
+            self._sync_gpu(release=False, all_slots=True)
             return super().status()
 
     def _collect_updates(
