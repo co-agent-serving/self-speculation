@@ -38,7 +38,7 @@ from .engines import (
     verify_fork_cache,
 )
 from .forks import PrefixForkBuilder, PromptRenderer, render_fork_base
-from .models import InferenceRequest, StreamSnapshot, TokenLogprob, ToolCall, json_dumps_bytes
+from .models import InferenceRequest, StreamSnapshot, TokenLogprob, ToolCall, json_dumps_bytes, json_loads
 from .protocols import (
     ProfileRegistry,
     ProfileResolution,
@@ -134,8 +134,7 @@ def _tool_name_logprobs(
 
 
 def _per_call_logprobs(
-    tokens: tuple[TokenLogprob, ...],
-    calls: tuple[ToolCall, ...],
+    tokens: tuple[TokenLogprob, ...], calls: tuple[ToolCall, ...]
 ) -> tuple[dict[str, Any], ...]:
     """Decompose generated token logprobs per decoded call for prefix-confidence gating."""
     generated, bounds = _token_bounds(tokens)
@@ -146,41 +145,25 @@ def _per_call_logprobs(
         if raw_span is not None:
             span_start = raw_span[0] if call.raw and generated.startswith(call.raw, raw_span[0]) else cursor
             span_end = raw_span[1]
+        elif (name_pos := generated.find(call.name, cursor)) >= 0:
+            span_start = cursor if index == 0 else name_pos
+            next_call = calls[index + 1] if index + 1 < len(calls) else None
+            after = name_pos + len(call.name)
+            next_start = generated.find(next_call.raw, after) if (next_call and next_call.raw) else -1
+            if next_call is not None and next_start < 0:
+                next_start = generated.find(next_call.name, after)
+            span_end = next_start if next_start >= 0 else len(generated)
         else:
-            name_pos = generated.find(call.name, cursor)
-            if name_pos >= 0:
-                span_start = cursor if index == 0 else name_pos
-                next_call = calls[index + 1] if index + 1 < len(calls) else None
-                next_start = -1
-                if next_call is not None:
-                    after = name_pos + len(call.name)
-                    if next_call.raw:
-                        next_start = generated.find(next_call.raw, after)
-                    if next_start < 0:
-                        next_start = generated.find(next_call.name, after)
-                span_end = next_start if next_start >= 0 else len(generated)
-            else:
-                span_end = len(generated) if index + 1 == len(calls) else cursor
+            span_start, span_end = cursor, len(generated) if index + 1 == len(calls) else cursor
 
-        call_tokens = tuple(
-            token
-            for token, (left, right) in zip(tokens, bounds)
-            if left < span_end and right > span_start
-        )
-        values = [
-            token.logprob
-            for token in call_tokens
-            if token.logprob is not None and math.isfinite(token.logprob)
-        ]
+        call_tokens = tuple(t for t, (l, r) in zip(tokens, bounds) if l < span_end and r > span_start)
+        values = [t.logprob for t in call_tokens if t.logprob is not None and math.isfinite(t.logprob)]
         per_call.append(
             {
-                "token_count": len(values),
-                "mean": sum(values) / len(values),
-                "minimum": min(values),
-                "tool_name": _tool_name_logprobs(call_tokens, (call,)),
+                "token_count": len(values), "mean": sum(values) / len(values),
+                "minimum": min(values), "tool_name": _tool_name_logprobs(call_tokens, (call,)),
             }
-            if values
-            else {"token_count": 0}
+            if values else {"token_count": 0}
         )
         cursor = max(cursor, span_end)
     return tuple(per_call)
@@ -208,12 +191,7 @@ def _action_identity(value: Any, *, candidate_id: str) -> dict[str, Any] | None:
         raise ValueError("candidate.action_identity.projected must be a boolean")
     if projected != (predicted != execution):
         raise ValueError("candidate.action_identity projection flag is inconsistent")
-    return {
-        "version": version,
-        "predicted_action_id": predicted,
-        "execution_action_id": execution,
-        "projected": projected,
-    }
+    return {"version": version, "predicted_action_id": predicted, "execution_action_id": execution, "projected": projected}
 
 
 @dataclass(slots=True)
@@ -254,11 +232,7 @@ class CandidateBundleBuilder:
             raise ValueError(f"candidates exceeds the server limit of {self.max_candidates}")
 
         max_draft_tokens = min(
-            _positive_integer(
-                payload.get("max_draft_tokens"),
-                field="max_draft_tokens",
-                fallback=self.max_draft_tokens,
-            ),
+            _positive_integer(payload.get("max_draft_tokens"), field="max_draft_tokens", fallback=self.max_draft_tokens),
             self.max_draft_tokens,
         )
         model_payload = payload.get("model") or {}
@@ -266,11 +240,9 @@ class CandidateBundleBuilder:
             raise ValueError("model must be an object")
         requested_profile, profile_was_supplied = _requested_profile(payload)
         resolution, format_name = _resolve_protocol(
-            self.profile_registry,
-            profile=requested_profile,
+            self.profile_registry, profile=requested_profile,
             model_name=str(model_payload.get("id") or "").strip() or None,
-            format_name=payload.get("format"),
-            chat_template=_chat_template(payload),
+            format_name=payload.get("format"), chat_template=_chat_template(payload),
             default_format=self.default_format,
         )
         if not format_name:
@@ -282,36 +254,16 @@ class CandidateBundleBuilder:
         boundary_text = str(boundary_val) if boundary_val is not None else None
         if boundary_text == "":
             raise ValueError("boundary must not be empty")
-        if (
-            boundary_text is not None
-            and resolution is not None
-            and profile_was_supplied
-            and boundary_text != resolution.profile.boundary_text
-        ):
-            raise ValueError(
-                f"boundary must match the selected tool-call profile: expected {resolution.profile.boundary_text!r}"
-            )
-        prompt_token_count = (
-            int(payload["prompt_token_count"])
-            if payload.get("prompt_token_count") is not None
-            else None
-        )
-        resolved_boundary = (
-            boundary_text
-            if boundary_text is not None
-            else (resolution.profile.boundary_text if resolution is not None else None)
-        )
+        if boundary_text is not None and resolution is not None and profile_was_supplied and boundary_text != resolution.profile.boundary_text:
+            raise ValueError(f"boundary must match the selected tool-call profile: expected {resolution.profile.boundary_text!r}")
+        prompt_token_count = int(payload["prompt_token_count"]) if payload.get("prompt_token_count") is not None else None
+        resolved_boundary = boundary_text if boundary_text is not None else (resolution.profile.boundary_text if resolution else None)
         builder = ToolCallDraftBuilder(
-            formatter=(
-                self.formatter_registry.formatter(format_name)
-                if resolution is not None
-                else format_tool_call_draft
-            ),
+            formatter=self.formatter_registry.formatter(format_name) if resolution is not None else format_tool_call_draft,
             tokenizer=self.tokenizer,
             boundary_resolver=(
                 (lambda _: DraftBoundary(text=resolved_boundary, token_ids=self._boundary_cache.get(resolved_boundary, ())))
-                if resolved_boundary is not None
-                else default_draft_boundary
+                if resolved_boundary is not None else default_draft_boundary
             ),
             max_draft_tokens=max_draft_tokens,
         )
@@ -355,20 +307,12 @@ class CandidateBundleBuilder:
             if cached is not None:
                 text, token_ids, cached_boundary = cached
                 draft = DraftRequest(
-                    request_id=request_id,
-                    text=text,
-                    token_ids=token_ids,
-                    boundary=cached_boundary,
-                    prompt_token_count=prompt_token_count,
-                    tool_calls=(call,),
-                    metadata=metadata,
+                    request_id=request_id, text=text, token_ids=token_ids, boundary=cached_boundary,
+                    prompt_token_count=prompt_token_count, tool_calls=(call,), metadata=metadata,
                 )
             else:
                 draft = await builder.build_for_request(
-                    (call,),
-                    request_id=request_id,
-                    prompt_token_count=prompt_token_count,
-                    metadata=metadata,
+                    (call,), request_id=request_id, prompt_token_count=prompt_token_count, metadata=metadata
                 )
                 if resolved_boundary is not None and draft.boundary and draft.boundary.token_ids and len(self._boundary_cache) < 64:
                     self._boundary_cache[resolved_boundary] = draft.boundary.token_ids
@@ -379,13 +323,8 @@ class CandidateBundleBuilder:
                         del self._draft_cache[next(iter(self._draft_cache))]
             drafts.append(draft)
         return DraftBundle(
-            request_id=request_id,
-            drafts=tuple(drafts),
-            metadata={
-                "version": payload.get("version", 1),
-                "model": dict(model_payload),
-                **({"profile": profile_map} if profile_map is not None else {}),
-            },
+            request_id=request_id, drafts=tuple(drafts),
+            metadata={"version": payload.get("version", 1), "model": dict(model_payload), **({"profile": profile_map} if profile_map else {})},
         )
 
 
@@ -413,7 +352,7 @@ def _coerce_xml_value(raw: Any, schema: Any) -> Any:
     if kind is None or kind == "string":
         return raw
     try:
-        value = json.loads(raw)
+        value = json_loads(raw)
     except (json.JSONDecodeError, TypeError, ValueError):
         return raw
     if kind == "integer":
@@ -523,13 +462,8 @@ class SnapshotForkRunner:
             entry.prewarm_event = None
 
     def register_actor_context(
-        self,
-        request_id: str,
-        provider_payload: Mapping[str, Any],
-        *,
-        wait_for_prefill: bool = False,
+        self, request_id: str, provider_payload: Mapping[str, Any], *, wait_for_prefill: bool = False
     ) -> bool:
-        """Pre-populate the per-request actor context cache from a proxied request."""
         normalized = str(request_id or "").strip()
         if self.max_cached_bases <= 0 or not normalized or not isinstance(provider_payload, Mapping):
             return False
@@ -540,13 +474,8 @@ class SnapshotForkRunner:
         return True
 
     def register_actor_token_ids(
-        self,
-        request_id: str,
-        prompt_token_ids: Sequence[int],
-        *,
-        prompt_text: str | None = None,
+        self, request_id: str, prompt_token_ids: Sequence[int], *, prompt_text: str | None = None
     ) -> bool:
-        """Cache exact engine-native prompt token IDs and mark prefill ready."""
         normalized = str(request_id or "").strip()
         if self.max_cached_bases <= 0 or not normalized or not prompt_token_ids:
             return False
@@ -557,12 +486,7 @@ class SnapshotForkRunner:
         self._wake_prewarm(entry)
         return True
 
-    def append_actor_generated_token_ids(
-        self,
-        request_id: str,
-        token_ids: Sequence[int],
-    ) -> bool:
-        """Append exact streamed Actor token IDs so forks avoid re-tokenization drift."""
+    def append_actor_generated_token_ids(self, request_id: str, token_ids: Sequence[int]) -> bool:
         normalized = str(request_id or "").strip()
         if self.max_cached_bases <= 0 or not normalized or not token_ids:
             return False
@@ -576,12 +500,9 @@ class SnapshotForkRunner:
         return True
 
     def mark_actor_prefill_ready(self, request_id: str) -> None:
-        normalized = str(request_id or "").strip()
-        if not normalized or self.max_cached_bases <= 0:
-            return
-        entry = self._actors.get(normalized)
-        if entry is not None:
-            self._wake_prewarm(entry)
+        if self.max_cached_bases > 0 and (normalized := str(request_id or "").strip()):
+            if (entry := self._actors.get(normalized)) is not None:
+                self._wake_prewarm(entry)
 
     def evict_cached_base(self, request_id: str) -> None:
         entry = self._actors.pop(request_id, None)
@@ -595,11 +516,9 @@ class SnapshotForkRunner:
         entry = self._actors.get(request_id)
         if entry is not None and entry.request is not None and entry.prefill_ready:
             return
-        if entry is None:
-            entry = self._touch_actor(request_id)
-        event = entry.prewarm_event
-        if event is None:
-            event = entry.prewarm_event = asyncio.Event()
+        entry = entry or self._touch_actor(request_id)
+        event = entry.prewarm_event or asyncio.Event()
+        entry.prewarm_event = event
         try:
             await asyncio.wait_for(event.wait(), timeout=timeout_s)
         except asyncio.TimeoutError:
@@ -611,8 +530,7 @@ class SnapshotForkRunner:
     async def _cached_tokenize(self, text: str) -> tuple[int, ...]:
         if not text:
             return ()
-        cached = self._token_seq_cache.get(text)
-        if cached is not None:
+        if (cached := self._token_seq_cache.get(text)) is not None:
             return cached
         encoded = self.tokenizer(text)
         if inspect.isawaitable(encoded):
@@ -622,12 +540,7 @@ class SnapshotForkRunner:
             self._token_seq_cache[text] = result
         return result
 
-    def _resolve_actor_request(
-        self,
-        request_id: str,
-        payload: Mapping[str, Any],
-        context: Mapping[str, Any],
-    ) -> InferenceRequest:
+    def _resolve_actor_request(self, request_id: str, payload: Mapping[str, Any], context: Mapping[str, Any]) -> InferenceRequest:
         entry = self._actors.get(request_id)
         if not context and entry is not None and entry.request is not None:
             return entry.request
@@ -639,11 +552,7 @@ class SnapshotForkRunner:
         return actor_request
 
     async def _render_base_cached(
-        self,
-        actor_request: InferenceRequest,
-        *,
-        renderer: PromptRenderer | None,
-        renderer_key: str,
+        self, actor_request: InferenceRequest, *, renderer: PromptRenderer | None, renderer_key: str
     ) -> str:
         if actor_request.prompt is not None or self.max_cached_bases == 0:
             return await render_fork_base(actor_request, prompt_renderer=renderer)
@@ -651,14 +560,11 @@ class SnapshotForkRunner:
         if entry is not None and entry.prompt_text is not None:
             return entry.prompt_text
         cached = entry.rendered_bases.get(renderer_key) if entry is not None else None
-        if cached is not None and cached[0] is actor_request:
-            return cached[2]
         signature = (actor_request.model, actor_request.messages, actor_request.tools)
-        if cached is not None and cached[1] == signature:
+        if cached is not None and (cached[0] is actor_request or cached[1] == signature):
             return cached[2]
         base_prompt = await render_fork_base(actor_request, prompt_renderer=renderer)
-        entry = self._touch_actor(actor_request.request_id)
-        entry.rendered_bases[renderer_key] = (actor_request, signature, base_prompt)
+        self._touch_actor(actor_request.request_id).rendered_bases[renderer_key] = (actor_request, signature, base_prompt)
         return base_prompt
 
     async def run(self, payload: Mapping[str, Any]) -> DraftRequest:
@@ -1217,26 +1123,21 @@ class SelfSpeculationControlPlane:
     def register_actor_context(
         self, request_id: str, provider_payload: Mapping[str, Any], *, wait_for_prefill: bool = False
     ) -> bool:
-        normalized = self._open_id(request_id)
-        return (
-            self.fork_runner.register_actor_context(normalized, provider_payload, wait_for_prefill=wait_for_prefill)
-            if normalized is not None
-            else False
+        return bool(
+            (n := self._open_id(request_id))
+            and self.fork_runner.register_actor_context(n, provider_payload, wait_for_prefill=wait_for_prefill)
         )
 
     def register_actor_token_ids(
         self, request_id: str, prompt_token_ids: Sequence[int], *, prompt_text: str | None = None
     ) -> bool:
-        normalized = self._open_id(request_id)
-        return (
-            self.fork_runner.register_actor_token_ids(normalized, prompt_token_ids, prompt_text=prompt_text)
-            if normalized is not None
-            else False
+        return bool(
+            (n := self._open_id(request_id))
+            and self.fork_runner.register_actor_token_ids(n, prompt_token_ids, prompt_text=prompt_text)
         )
 
     def append_actor_generated_token_ids(self, request_id: str, token_ids: Sequence[int]) -> bool:
-        normalized = self._open_id(request_id)
-        return self.fork_runner.append_actor_generated_token_ids(normalized, token_ids) if normalized is not None else False
+        return bool((n := self._open_id(request_id)) and self.fork_runner.append_actor_generated_token_ids(n, token_ids))
 
     def mark_actor_prefill_ready(self, request_id: str) -> None:
         if self.fork_runner is not None and (normalized := str(request_id or "").strip()):
@@ -1252,29 +1153,17 @@ class SelfSpeculationControlPlane:
         attempt: int = 0,
         fallback_tokens: int = 0,
     ) -> DraftReceipt:
-        combined = self._combined(
-            request_id, state, wait_for_active=wait_for_active, include_prior_self=True
-        )
+        combined = self._combined(request_id, state, wait_for_active=wait_for_active, include_prior_self=True)
         observed = (
             self._combined(request_id, state, wait_for_active=wait_for_active, include_prior_self=False)
-            if state.prior_self_drafts
-            else combined
+            if state.prior_self_drafts else combined
         )
         reg_key = _bundle_registration_key(combined)
-        if (
-            state.last_submitted_key == reg_key
-            and state.last_submitted_receipt is not None
-            and state.last_submitted_receipt.registered
-        ):
+        if state.last_submitted_key == reg_key and state.last_submitted_receipt and state.last_submitted_receipt.registered:
             receipt = state.last_submitted_receipt
         elif async_feedback:
             self._schedule_background_feedback(request_id, state, combined, reg_key, attempt)
-            receipt = DraftReceipt(
-                request_id=request_id,
-                registered=False,
-                draft_token_count=fallback_tokens,
-                details={"d3_async": True},
-            )
+            receipt = DraftReceipt(request_id=request_id, registered=False, draft_token_count=fallback_tokens, details={"d3_async": True})
         else:
             try:
                 receipt = await self.feedback.submit(combined)
@@ -1283,14 +1172,11 @@ class SelfSpeculationControlPlane:
                     raise
                 draft_tokens = fallback_tokens or max((len(d.token_ids) for d in combined.drafts), default=0)
                 receipt = DraftReceipt(
-                    request_id=request_id,
-                    registered=False,
-                    draft_token_count=draft_tokens,
+                    request_id=request_id, registered=False, draft_token_count=draft_tokens,
                     details={"d3_skipped": "request_not_active"},
                 )
             if receipt.registered:
-                state.last_submitted_key = reg_key
-                state.last_submitted_receipt = receipt
+                state.last_submitted_key, state.last_submitted_receipt = reg_key, receipt
         return _receipt_with_bundle_observation(receipt, observed)
 
     async def submit_candidates(self, payload: Mapping[str, Any]) -> DraftReceipt:
