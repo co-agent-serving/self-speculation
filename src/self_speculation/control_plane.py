@@ -74,14 +74,11 @@ def _array(value: Any, *, field: str) -> tuple[Any, ...]:
 def _locate_raw(generated: str, call: ToolCall, cursor: int) -> tuple[int, int] | None:
     if not call.raw:
         return None
-    pos = generated.find(call.raw, cursor)
-    if pos >= 0:
+    if (pos := generated.find(call.raw, cursor)) >= 0:
         return pos, pos + len(call.raw)
-    name_in_raw = call.raw.find(call.name)
-    if name_in_raw >= 0:
+    if (name_in_raw := call.raw.find(call.name)) >= 0:
         tail = call.raw[name_in_raw:]
-        tail_pos = generated.find(tail, cursor)
-        if tail_pos >= 0:
+        if (tail_pos := generated.find(tail, cursor)) >= 0:
             return tail_pos, tail_pos + len(tail)
     return None
 
@@ -96,41 +93,25 @@ def _token_bounds(tokens: tuple[TokenLogprob, ...]) -> tuple[str, list[tuple[int
     return "".join(token.token for token in tokens), bounds
 
 
-def _tool_name_logprobs(
-    tokens: tuple[TokenLogprob, ...],
-    calls: tuple[ToolCall, ...],
-) -> dict[str, Any]:
+def _tool_name_logprobs(tokens: tuple[TokenLogprob, ...], calls: tuple[ToolCall, ...]) -> dict[str, Any]:
     """Measure only generated tokens overlapping decoded tool names."""
     generated, bounds = _token_bounds(tokens)
-    spans = [
-        (left, right, token.logprob)
-        for token, (left, right) in zip(tokens, bounds)
-        if token.logprob is not None and math.isfinite(token.logprob)
-    ]
+    spans = [(l, r, t.logprob) for t, (l, r) in zip(tokens, bounds) if t.logprob is not None and math.isfinite(t.logprob)]
     selected: list[float] = []
-    cursor = 0
-    matched_calls = 0
+    cursor = matched_calls = 0
     for call in calls:
         raw_span = _locate_raw(generated, call, cursor)
-        search_start = raw_span[0] if raw_span else cursor
-        start = generated.find(call.name, search_start)
-        if start < 0:
+        if (start := generated.find(call.name, raw_span[0] if raw_span else cursor)) < 0:
             continue
         end = start + len(call.name)
-        values = [val for left, right, val in spans if left < end and right > start]
-        if values:
+        if values := [val for l, r, val in spans if l < end and r > start]:
             selected.extend(values)
             matched_calls += 1
         cursor = max(end, raw_span[1]) if raw_span else end
     if not selected:
         return {"token_count": 0, "matched_calls": 0}
     minimum = min(selected)
-    return {
-        "token_count": len(selected),
-        "matched_calls": matched_calls,
-        "minimum": minimum,
-        "minimum_probability": math.exp(minimum),
-    }
+    return {"token_count": len(selected), "matched_calls": matched_calls, "minimum": minimum, "minimum_probability": math.exp(minimum)}
 
 
 def _per_call_logprobs(
@@ -634,11 +615,14 @@ class SnapshotForkRunner:
 
         entry = self._actors.get(request_id)
         actor_prompt_ids = entry.prompt_ids if (entry is not None and actor_request.prompt is None) else None
-        if actor_prompt_ids is not None and entry.prompt_text is None and self.token_decoder is not None:
-            decoded_tail = self.token_decoder(actor_prompt_ids[-24:])
-            if inspect.isawaitable(decoded_tail):
-                decoded_tail = await decoded_tail
-            base_prompt = str(decoded_tail or "")
+        if actor_prompt_ids is not None and entry is not None and self.token_decoder is not None:
+            if entry.prompt_text is not None:
+                base_prompt = entry.prompt_text
+            else:
+                decoded_tail = self.token_decoder(actor_prompt_ids[-24:])
+                if inspect.isawaitable(decoded_tail):
+                    decoded_tail = await decoded_tail
+                base_prompt = entry.prompt_text = str(decoded_tail or "")
         else:
             renderer_key = resolution.profile.prompt_renderer if (resolution is not None and profile_renderer is not None) else "__default__"
             base_prompt = await self._render_base_cached(
@@ -1332,7 +1316,7 @@ def install_self_speculation_routes(
     if getattr(state, marker, False):
         return False
     try:
-        from fastapi import HTTPException, Response
+        from fastapi import HTTPException, Request, Response
     except ImportError as error:  # pragma: no cover - optional dependency
         raise ImportError("control-plane routes require: pip install 'self-speculation[server]'") from error
 
@@ -1346,30 +1330,36 @@ def install_self_speculation_routes(
         except Exception as error:
             raise HTTPException(status_code=503, detail=str(error)) from error
 
+    async def _json_body(request: Request) -> Mapping[str, Any]:
+        try:
+            payload = json_loads(await request.body())
+        except Exception as error:
+            raise HTTPException(status_code=422, detail=f"invalid JSON body: {error}") from error
+        if not isinstance(payload, Mapping):
+            raise HTTPException(status_code=422, detail="request body must be a JSON object")
+        return payload
+
     def _json_response(payload: Any) -> Response:
         return Response(content=json_dumps_bytes(payload), media_type="application/json")
 
     def receipt_payload(receipt: DraftReceipt) -> Response:
         return _json_response({
-            "request_id": receipt.request_id,
-            "registered": receipt.registered,
-            "draft_token_count": receipt.draft_token_count,
-            "accepted_token_count": receipt.accepted_token_count,
+            "request_id": receipt.request_id, "registered": receipt.registered,
+            "draft_token_count": receipt.draft_token_count, "accepted_token_count": receipt.accepted_token_count,
             "details": dict(receipt.details),
         })
 
-    async def candidates(payload: dict[str, Any]) -> Response:
-        return receipt_payload(await _guard(control_plane.submit_candidates(payload)))
+    async def candidates(request: Request) -> Response:
+        return receipt_payload(await _guard(control_plane.submit_candidates(await _json_body(request))))
 
-    async def fork(payload: dict[str, Any]) -> Response:
-        return receipt_payload(await _guard(control_plane.fork(payload)))
+    async def fork(request: Request) -> Response:
+        return receipt_payload(await _guard(control_plane.fork(await _json_body(request))))
 
-    async def clear(payload: dict[str, Any]) -> Response:
-        request_id = str(payload.get("request_id") or "")
+    async def clear(request: Request) -> Response:
+        request_id = str((await _json_body(request)).get("request_id") or "")
         verification = await _guard(control_plane.clear(request_id))
         return _json_response({
-            "status": "cleared",
-            "request_id": request_id,
+            "status": "cleared", "request_id": request_id,
             **({"verification": verification.to_mapping()} if verification is not None else {}),
         })
 
@@ -1378,15 +1368,14 @@ def install_self_speculation_routes(
         cached = bool(runner is not None and runner.max_cached_bases > 0)
         return _json_response({
             "capabilities": {
-                "fork": runner is not None,
-                "candidates": True,
-                "logprobs": bool(runner is not None and runner.engine.capabilities.logprobs),
-                "provider": bool(provider),
+                "fork": runner is not None, "candidates": True,
+                "logprobs": bool(runner is not None and runner.engine.capabilities.logprobs), "provider": bool(provider),
             },
-            "cached_context": cached,
-            "prewarmed_context": bool(prewarmed_context and cached),
+            "cached_context": cached, "prewarmed_context": bool(prewarmed_context and cached),
         })
 
+    for fn in (candidates, fork, clear):
+        fn.__annotations__["request"] = Request
     add_api_route(prefix + "/candidates", candidates, methods=["POST"])
     add_api_route(prefix + "/fork", fork, methods=["POST"])
     add_api_route(prefix + "/clear", clear, methods=["POST"])

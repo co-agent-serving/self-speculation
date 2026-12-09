@@ -97,64 +97,38 @@ class ForkController:
         self.strict_draft_errors = strict_draft_errors
 
     async def _submit_draft(
-        self,
-        tool_calls: tuple[ToolCall, ...],
-        main_request: InferenceRequest,
-        fork_request: InferenceRequest,
+        self, tool_calls: tuple[ToolCall, ...], main_request: InferenceRequest, fork_request: InferenceRequest
     ) -> tuple[DraftRequest, DraftReceipt]:
-        assert self.draft_builder is not None
-        assert self.draft_feedback is not None
+        assert self.draft_builder is not None and self.draft_feedback is not None
         try:
-            draft = await self.draft_builder.build(
-                tool_calls, main_request, fork_request
-            )
+            draft = await self.draft_builder.build(tool_calls, main_request, fork_request)
         except Exception as error:
             raise _DraftOperationError("build", error) from error
         try:
-            receipt = await self.draft_feedback.submit(
-                DraftBundle(request_id=draft.request_id, drafts=(draft,))
-            )
+            receipt = await self.draft_feedback.submit(DraftBundle(request_id=draft.request_id, drafts=(draft,)))
         except Exception as error:
             raise _DraftOperationError("submit", error) from error
         if not isinstance(receipt, DraftReceipt):
-            error = TypeError("draft feedback must return DraftReceipt")
-            raise _DraftOperationError("submit", error)
+            raise _DraftOperationError("submit", TypeError("draft feedback must return DraftReceipt"))
         return draft, receipt
 
     async def stream(self, request: InferenceRequest) -> AsyncIterator[ForkEvent]:
         validate_request(self.engine, request)
-
         main_iterator = self.engine.stream(request).__aiter__()
         fork_iterator: AsyncIterator[StreamChunk] | None = None
-        main_task: asyncio.Task[StreamChunk] | None = asyncio.create_task(
-            anext(main_iterator)
-        )
+        main_task: asyncio.Task[StreamChunk] | None = asyncio.create_task(anext(main_iterator))
         fork_task: asyncio.Task[StreamChunk] | None = None
         draft_task: asyncio.Task[tuple[DraftRequest, DraftReceipt]] | None = None
-        snapshot = StreamSnapshot()
-        fork_started = False
-        fork_terminal = False
-        fork_request: InferenceRequest | None = None
-        decoder: ToolCallDecoder | None = None
+        snapshot, fork_request, decoder = StreamSnapshot(), None, None
+        fork_started = fork_terminal = draft_started = draft_cleared = False
         decoded: list[ToolCall] = []
-        draft_started = False
-        draft_cleared = False
 
         def start_draft(tool_calls: tuple[ToolCall, ...]) -> None:
             nonlocal draft_started, draft_task
-            if (
-                draft_started
-                or not tool_calls
-                or self.draft_feedback is None
-                or self.draft_builder is None
-                or fork_request is None
-                or main_task is None
-            ):
+            if draft_started or not tool_calls or self.draft_feedback is None or self.draft_builder is None or fork_request is None or main_task is None:
                 return
             draft_started = True
-            draft_task = asyncio.create_task(
-                self._submit_draft(tool_calls, request, fork_request)
-            )
+            draft_task = asyncio.create_task(self._submit_draft(tool_calls, request, fork_request))
 
         try:
             while any(task is not None for task in (main_task, fork_task, draft_task)):
@@ -162,7 +136,6 @@ class ForkController:
                     {task for task in (main_task, fork_task, draft_task) if task is not None},
                     return_when=asyncio.FIRST_COMPLETED,
                 )
-
                 if main_task is not None and main_task in done:
                     try:
                         chunk = main_task.result()
@@ -192,15 +165,13 @@ class ForkController:
                                 yield ForkStartedEvent(fork_request, snapshot)
                         main_task = asyncio.create_task(anext(main_iterator))
 
-                if main_task is None and fork_task is not None:
-                    fork_task.cancel()
-                    await asyncio.gather(fork_task, return_exceptions=True)
-                    fork_task = None
-                    fork_terminal = True
-                    yield ForkSkippedEvent("main stream completed before the fork finished")
-                if main_task is None and draft_task is not None:
-                    draft_task.cancel()
-                    await asyncio.gather(draft_task, return_exceptions=True)
+                if main_task is None:
+                    for pending_task in (t for t in (fork_task, draft_task) if t is not None):
+                        pending_task.cancel()
+                        await asyncio.gather(pending_task, return_exceptions=True)
+                    if fork_task is not None:
+                        fork_task, fork_terminal = None, True
+                        yield ForkSkippedEvent("main stream completed before the fork finished")
                     draft_task = None
 
                 if fork_task is not None and fork_task in done:
@@ -224,8 +195,7 @@ class ForkController:
                             fork_terminal = True
                             yield ForkCompletedEvent(tuple(decoded))
                     except Exception as error:
-                        fork_task = None
-                        fork_terminal = True
+                        fork_task, fork_terminal = None, True
                         yield ForkFailedEvent("stream", error)
                         if self.strict_fork_errors:
                             raise
@@ -235,8 +205,7 @@ class ForkController:
                             assert decoder is not None
                             calls = tuple(decoder.feed(chunk))
                         except Exception as error:
-                            fork_task = None
-                            fork_terminal = True
+                            fork_task, fork_terminal = None, True
                             yield ForkFailedEvent("decode", error)
                             if self.strict_fork_errors:
                                 raise
@@ -262,7 +231,6 @@ class ForkController:
 
             if fork_started and not fork_terminal:
                 yield ForkCompletedEvent(tuple(decoded))
-
             if draft_started and self.draft_feedback is not None:
                 try:
                     await self.draft_feedback.clear(request.request_id)
@@ -275,7 +243,7 @@ class ForkController:
                 finally:
                     draft_cleared = True
         finally:
-            pending = [task for task in (main_task, fork_task, draft_task) if task is not None]
+            pending = [t for t in (main_task, fork_task, draft_task) if t is not None]
             for task in pending:
                 task.cancel()
             if pending:
@@ -290,24 +258,15 @@ class ForkController:
                     pass
 
     async def run(self, request: InferenceRequest) -> ForkRunResult:
-        main = StreamSnapshot()
-        fork_request: InferenceRequest | None = None
-        fork_text = ""
-        decoded_calls: list[ToolCall] = []
-        skipped_reason: str | None = None
-        failure: ForkFailedEvent | None = None
-        draft_receipt: DraftReceipt | None = None
-        draft_failure: DraftFailedEvent | None = None
-
+        main, fork_request, fork_parts, decoded_calls = StreamSnapshot(), None, [], []
+        skipped_reason = failure = draft_receipt = draft_failure = None
         async for event in self.stream(request):
-            if isinstance(event, MainChunkEvent):
-                main = event.snapshot
-            elif isinstance(event, MainCompletedEvent):
+            if isinstance(event, (MainChunkEvent, MainCompletedEvent)):
                 main = event.snapshot
             elif isinstance(event, ForkStartedEvent):
                 fork_request = event.request
             elif isinstance(event, ForkChunkEvent):
-                fork_text += event.chunk.generated_text
+                fork_parts.append(event.chunk.generated_text)
             elif isinstance(event, ToolCallEvent):
                 decoded_calls.append(event.tool_call)
             elif isinstance(event, ForkCompletedEvent):
@@ -320,14 +279,7 @@ class ForkController:
                 draft_receipt = event.receipt
             elif isinstance(event, DraftFailedEvent):
                 draft_failure = event
-
         return ForkRunResult(
-            main=main,
-            fork_request=fork_request,
-            fork_text=fork_text,
-            tool_calls=tuple(decoded_calls),
-            skipped_reason=skipped_reason,
-            failure=failure,
-            draft_receipt=draft_receipt,
-            draft_failure=draft_failure,
+            main=main, fork_request=fork_request, fork_text="".join(fork_parts), tool_calls=tuple(decoded_calls),
+            skipped_reason=skipped_reason, failure=failure, draft_receipt=draft_receipt, draft_failure=draft_failure,
         )
