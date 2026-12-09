@@ -6,7 +6,7 @@ import json
 from dataclasses import dataclass
 from typing import Any
 
-from ..models import ToolCall
+from ..models import ToolCall, json_loads
 
 
 _CLOSING_MARKERS = {
@@ -21,8 +21,8 @@ def _arguments(value: Any) -> Any:
         return {}
     if isinstance(value, str):
         try:
-            return json.loads(value)
-        except json.JSONDecodeError:
+            return json_loads(value)
+        except ValueError:
             return value
     return value
 

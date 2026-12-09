@@ -165,24 +165,14 @@ class BoundaryDraftStore:
             raise ValueError("inject_window must be non-negative")
         if resync_anchor_tokens < 0:
             raise ValueError("resync_anchor_tokens must be non-negative")
-        self.max_draft_tokens = max_draft_tokens
-        self.inject_window = inject_window
-        self.resync_anchor_tokens = resync_anchor_tokens
-        self.boundary_tokenizer = boundary_tokenizer
+        self.max_draft_tokens, self.inject_window = max_draft_tokens, inject_window
+        self.resync_anchor_tokens, self.boundary_tokenizer = resync_anchor_tokens, boundary_tokenizer
         self._lock = threading.RLock()
         self._requests: dict[str, _RequestDraft] = {}
-        self._registrations = 0
-        self._injections = 0
-        self._proposed_tokens = 0
-        self._divergent_drafts = 0
-        self._stale_drafts = 0
-        self._registered_candidates = 0
-        self._fallback_injections = 0
-        self._resolved_proposals = 0
-        self._unresolved_proposals = 0
-        self._unresolved_draft_tokens = 0
-        self._accepted_draft_tokens = 0
-        self._rejected_draft_tokens = 0
+        self._registrations = self._injections = self._proposed_tokens = 0
+        self._divergent_drafts = self._stale_drafts = self._registered_candidates = 0
+        self._fallback_injections = self._resolved_proposals = self._unresolved_proposals = 0
+        self._unresolved_draft_tokens = self._accepted_draft_tokens = self._rejected_draft_tokens = 0
 
     @property
     def has_active_requests(self) -> bool:
@@ -302,12 +292,9 @@ class BoundaryDraftStore:
             ("id", candidate_id) if candidate_id is not None else ("tokens", token_ids, boundary_tokens)
         )
         return _CandidateDraft(
-            token_ids=token_ids,
-            boundary_token_ids=boundary_tokens,
-            prompt_token_count=draft.prompt_token_count,
-            identity=identity,
-            candidate_id=candidate_id,
-            candidate_ids=candidate_ids,
+            token_ids=token_ids, boundary_token_ids=boundary_tokens,
+            prompt_token_count=draft.prompt_token_count, identity=identity,
+            candidate_id=candidate_id, candidate_ids=candidate_ids,
             sources=_metadata_strings(draft.metadata.get("sources")),
         )
 
@@ -404,25 +391,17 @@ class BoundaryDraftStore:
             candidate.fired = True
         state.last_offer_sequence_length = sequence_length
         state.pending = _PendingProposal(
-            token_ids=tuple(proposed),
-            sequence_length=sequence_length,
-            candidate_index=candidate_index,
-            candidate_id=candidate.candidate_id,
-            candidate_ids=candidate.candidate_ids,
-            sources=candidate.sources,
+            tuple(proposed), sequence_length, candidate_index,
+            candidate.candidate_id, candidate.candidate_ids, candidate.sources,
         )
         self._injections += 1
         self._proposed_tokens += len(proposed)
         if candidate_index > 0:
             self._fallback_injections += 1
         return DraftProposal(
-            request_id=request_id,
-            token_ids=proposed,
-            skipped_prefix_tokens=start_offset,
-            generated_body_tokens=generated_body_len,
-            boundary_index=boundary_index,
-            candidate_index=candidate_index,
-            candidate_count=len(state.candidates),
+            request_id=request_id, token_ids=proposed, skipped_prefix_tokens=start_offset,
+            generated_body_tokens=generated_body_len, boundary_index=boundary_index,
+            candidate_index=candidate_index, candidate_count=len(state.candidates),
             candidate_id=candidate.candidate_id,
         )
 
@@ -632,18 +611,11 @@ class BoundaryDraftStore:
     def snapshot(self) -> DraftStoreSnapshot:
         with self._lock:
             return DraftStoreSnapshot(
-                active_requests=len(self._requests),
-                registrations=self._registrations,
-                injections=self._injections,
-                proposed_tokens=self._proposed_tokens,
-                divergent_drafts=self._divergent_drafts,
-                stale_drafts=self._stale_drafts,
-                registered_candidates=self._registered_candidates,
-                fallback_injections=self._fallback_injections,
-                resolved_proposals=self._resolved_proposals,
-                unresolved_proposals=self._unresolved_proposals,
-                unresolved_draft_tokens=self._unresolved_draft_tokens,
-                accepted_draft_tokens=self._accepted_draft_tokens,
+                active_requests=len(self._requests), registrations=self._registrations, injections=self._injections,
+                proposed_tokens=self._proposed_tokens, divergent_drafts=self._divergent_drafts, stale_drafts=self._stale_drafts,
+                registered_candidates=self._registered_candidates, fallback_injections=self._fallback_injections,
+                resolved_proposals=self._resolved_proposals, unresolved_proposals=self._unresolved_proposals,
+                unresolved_draft_tokens=self._unresolved_draft_tokens, accepted_draft_tokens=self._accepted_draft_tokens,
                 rejected_draft_tokens=self._rejected_draft_tokens,
             )
 

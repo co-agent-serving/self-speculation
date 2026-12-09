@@ -60,19 +60,11 @@ class TransformersBoundaryCandidateGenerator:
     requires_model_outputs = False
 
     def __init__(
-        self,
-        store: BoundaryDraftStore,
-        request_id: str,
-        *,
-        max_tokens: int,
-        prefix_token_ids: tuple[int, ...] = (),
+        self, store: BoundaryDraftStore, request_id: str, *, max_tokens: int, prefix_token_ids: tuple[int, ...] = ()
     ) -> None:
         if max_tokens <= 0:
             raise ValueError("max_tokens must be positive")
-        self.store = store
-        self.request_id = request_id
-        self.max_tokens = max_tokens
-        self.prefix_token_ids = prefix_token_ids
+        self.store, self.request_id, self.max_tokens, self.prefix_token_ids = store, request_id, max_tokens, prefix_token_ids
         self.proposal_count = self.proposed_tokens = self.accepted_tokens = self._last_candidate_length = 0
         self._cached_tail: list[int] = []
 
@@ -90,19 +82,14 @@ class TransformersBoundaryCandidateGenerator:
             self._cached_tail.extend(input_ids[0, len(self._cached_tail) : cur_len].tolist())
         prefix_len = len(self.prefix_token_ids)
         proposal = self.store.offer(
-            self.request_id,
-            self._cached_tail,
-            sequence_length=prefix_len + cur_len,
-            max_tokens=self.max_tokens,
-            prompt_offset=prefix_len,
+            self.request_id, self._cached_tail, sequence_length=prefix_len + cur_len,
+            max_tokens=self.max_tokens, prompt_offset=prefix_len,
         )
         if proposal is None:
             self._last_candidate_length = 0
             return input_ids, None
         torch = _torch()
-        candidate = torch.tensor([proposal.token_ids], dtype=input_ids.dtype).to(
-            device=input_ids.device, non_blocking=True
-        )
+        candidate = torch.tensor([proposal.token_ids], dtype=input_ids.dtype).to(device=input_ids.device, non_blocking=True)
         self._last_candidate_length = len(proposal.token_ids)
         self.proposal_count += 1
         self.proposed_tokens += self._last_candidate_length
@@ -143,14 +130,9 @@ def _boundary_assisted_generate(
         model._get_candidate_generator = types.MethodType(lambda _m, **_kw: draft_candidate_generator, model)
         try:
             return model._assisted_decoding(
-                input_ids,
-                logits_processor=logits_processor,
-                stopping_criteria=stopping_criteria,
-                generation_config=generation_config,
-                synced_gpus=synced_gpus,
-                streamer=self_speculation_streamer,
-                inputs_tensor=inputs_tensor,
-                **model_kwargs,
+                input_ids, logits_processor=logits_processor, stopping_criteria=stopping_criteria,
+                generation_config=generation_config, synced_gpus=synced_gpus,
+                streamer=self_speculation_streamer, inputs_tensor=inputs_tensor, **model_kwargs,
             )
         finally:
             if had_getter:
@@ -266,29 +248,21 @@ class TransformersEngine:
             raise ValueError("max_draft_tokens must be positive")
         if prefix_cache is not None and model_identity != prefix_cache.model_identity:
             raise ValueError("model_identity must match the shared TransformersPrefixCache")
-        self.model, self.tokenizer = model, tokenizer
-        self.prompt_renderer = prompt_renderer
+        self.model, self.tokenizer, self.prompt_renderer = model, tokenizer, prompt_renderer
         self.generation_kwargs = dict(generation_kwargs or {})
-        self.add_special_tokens = add_special_tokens
-        self.skip_special_tokens = skip_special_tokens
+        self.add_special_tokens, self.skip_special_tokens = add_special_tokens, skip_special_tokens
         self.clean_up_tokenization_spaces = clean_up_tokenization_spaces
-        self.draft_store = draft_store
-        self.max_draft_tokens = max_draft_tokens
+        self.draft_store, self.max_draft_tokens = draft_store, max_draft_tokens
         self.draft_request_predicate = draft_request_predicate or (lambda r: r.parent_request_id is None)
-        self.prefix_cache = prefix_cache
-        self.name = name
+        self.prefix_cache, self.name = prefix_cache, name
         if max_context_tokens is None and (cfg := getattr(model, "config", None)) is not None:
             max_context_tokens = next(
                 (int(v) for k in ("max_position_embeddings", "n_positions", "n_ctx") if (v := getattr(cfg, k, None)) is not None and int(v) > 0),
                 None,
             )
         self.capabilities = EngineCapabilities(
-            prompt=True,
-            chat=True,
-            token_ids=True,
-            prefix_cache=prefix_cache is not None,
-            cache_read_reporting=prefix_cache is not None,
-            draft_feedback=draft_store is not None,
+            prompt=True, chat=True, token_ids=True, prefix_cache=prefix_cache is not None,
+            cache_read_reporting=prefix_cache is not None, draft_feedback=draft_store is not None,
             max_context_tokens=max_context_tokens,
         )
 

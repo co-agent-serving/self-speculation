@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import json
 import re
 from dataclasses import dataclass
 from html import unescape
 from typing import Any
 
-from ..models import ToolCall
+from ..models import ToolCall, json_loads
 
 
 _DSML = r"(?:\||｜)DSML(?:\||｜)"
@@ -61,8 +60,8 @@ def _typed_value(raw: str, is_string: bool) -> Any:
     if is_string:
         return raw
     try:
-        return json.loads(raw)
-    except (json.JSONDecodeError, ValueError):
+        return json_loads(raw)
+    except ValueError:
         return _INVALID_TYPED_VALUE
 
 

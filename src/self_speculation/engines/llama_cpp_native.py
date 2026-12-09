@@ -105,12 +105,8 @@ def _chunk(payload: Any) -> StreamChunk | None:
         "",
     )
     return StreamChunk(
-        text=text,
-        reasoning=reasoning,
-        tool_call_deltas=_tool_deltas(delta),
-        finish_reason=choice.get("finish_reason"),
-        usage=usage,
-        raw=payload,
+        text=text, reasoning=reasoning, tool_call_deltas=_tool_deltas(delta),
+        finish_reason=choice.get("finish_reason"), usage=usage, raw=payload,
     )
 
 
@@ -145,22 +141,15 @@ class LlamaCppPythonEngine:
                 "LlamaCppBoundaryDraftModel; installing it afterwards does not "
                 "enable the logits required for verification"
             )
-        self.llama = llama
-        self.draft_model = draft_model
-        self.prompt_renderer = prompt_renderer
+        self.llama, self.draft_model, self.prompt_renderer = llama, draft_model, prompt_renderer
         self.generation_kwargs = dict(generation_kwargs or {})
         self.draft_request_predicate = draft_request_predicate or (lambda r: not r.request_id.endswith(":fork"))
-        self.name = name
-        self._generation_lock = threading.RLock()
+        self.name, self._generation_lock = name, threading.RLock()
         if max_context_tokens is None and callable(n_ctx := getattr(llama, "n_ctx", None)):
             max_context_tokens = int(n_ctx())
         self.capabilities = EngineCapabilities(
-            prompt=True,
-            chat=True,
-            structured_tool_deltas=True,
-            prefix_cache=prefix_cache,
-            draft_feedback=draft_model is not None,
-            max_context_tokens=max_context_tokens,
+            prompt=True, chat=True, structured_tool_deltas=True, prefix_cache=prefix_cache,
+            draft_feedback=draft_model is not None, max_context_tokens=max_context_tokens,
         )
 
     async def render_prompt(self, request: InferenceRequest) -> str:
