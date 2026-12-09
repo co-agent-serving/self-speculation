@@ -258,13 +258,16 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         await plane.clear("prewarm")
         self.assertIn("prewarm", fb.cleared)
 
-        # In-flight fork with 0 decoded calls aborts immediately once Actor crosses </think><tool_call>.
+        # In-flight fork aborts immediately when Actor crosses </think><tool_call> and diverges.
         def on_chunk(idx: int, _req: InferenceRequest) -> None:
             if idx == 1:
-                plane_late.append_actor_generated_token_ids("late", tokenize("</think>\n<tool_call>"))
+                plane_late.append_actor_generated_token_ids("late", tokenize("</think>\n<tool_call>\n<function=bash"))
 
         late_engine = FakeEngine(
-            [StreamChunk(text="<function=read", token_ids=(1,)), StreamChunk(text="><parameter=", token_ids=(2,))],
+            [
+                StreamChunk(text="<function=read", token_ids=tokenize("<function=read")),
+                StreamChunk(text="><parameter=", token_ids=tokenize("><parameter=")),
+            ],
             on_chunk=on_chunk,
         )
         plane_late, _ = self._plane(late_engine, token_decoder=lambda _ids: "<think>\n")
@@ -274,6 +277,25 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ControlRequestClosedError, "superseded by actor tool call"):
             await plane_late.fork({"request_id": "late", "snapshot": {"generated_text": "thinking"}, "options": {"actor_profile": "qwen4_xml"}})
         self.assertTrue(late_engine.closed)
+
+        # In-flight fork that leads Actor with an exact matching prefix completes after Actor enters <tool_call>.
+        def on_lead_chunk(idx: int, _req: InferenceRequest) -> None:
+            if idx == 1:
+                plane_lead.append_actor_generated_token_ids("lead", tokenize("</think>\n<tool_call>\n<function="))
+
+        lead_engine = FakeEngine(
+            [
+                StreamChunk(text="<function=read><parameter=path>", token_ids=tokenize("<function=read><parameter=path>"), usage={"cache_read_tokens": 20}),
+                StreamChunk(text="a</parameter></function></tool_call>", token_ids=tokenize("a</parameter></function></tool_call>"), finish_reason="stop"),
+            ],
+            on_chunk=on_lead_chunk,
+        )
+        plane_lead, _ = self._plane(lead_engine, token_decoder=lambda _ids: "<think>\n")
+        plane_lead.register_actor_context("lead", {"model": "Qwen/Qwen4-35B", "messages": [{"role": "user", "content": "hi"}]})
+        plane_lead.register_actor_token_ids("lead", [1, 2, 3])
+        plane_lead.append_actor_generated_token_ids("lead", tokenize("thinking"))
+        lead_receipt = await plane_lead.fork({"request_id": "lead", "snapshot": {"generated_text": "thinking"}, "options": {"actor_profile": "qwen4_xml"}})
+        self.assertTrue(lead_receipt.registered)
 
     async def test_cache_miss_409_fallback_and_prior_self_drafts(self) -> None:
         miss_engine = FakeEngine([

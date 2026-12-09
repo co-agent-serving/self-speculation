@@ -47,7 +47,7 @@ from .protocols import (
 )
 
 
-DEFAULT_FORK_MAX_TOKENS = 384
+DEFAULT_FORK_MAX_TOKENS = 512
 MAX_PREWARM_WAIT_SECONDS = 4.0
 ACTOR_PROMPT_TAIL_TOKENS = 24
 MAX_TRAILING_TOKENS_AFTER_CALL = 3
@@ -656,7 +656,11 @@ class SnapshotForkRunner:
         used_exact_token_ids = False
         close_ids: tuple[int, ...] = ()
         boundary_ids: tuple[int, ...] = ()
+        call_close_ids: tuple[int, ...] = ()
+        fork_tc_ids: list[int] = []
+        track_tc_prefix = False
         actor_close_pos = -1
+        actor_boundary_pos = -1
         last_checked_gen_len = 0
         if actor_prompt_ids is not None and entry is not None:
             gen_ids = list(entry.generated_ids)
@@ -669,11 +673,17 @@ class SnapshotForkRunner:
                 if envelope is not None:
                     close_ids = await self._cached_tokenize(envelope.close)
             boundary_ids = await self._cached_tokenize(continuation.boundary)
-            actor_close_pos, entered = _boundary_status(gen_ids, close_ids, boundary_ids)
-            if entered:
+            call_close_ids = await self._cached_tokenize(close_text) if close_text else ()
+            actor_close_pos, actor_boundary_pos = _boundary_status(gen_ids, close_ids, boundary_ids)
+            if actor_boundary_pos >= 0:
                 raise ControlRequestClosedError("self-speculation fork superseded by actor tool call")
             suffix_text = continuation.decoder_prefix if actor_close_pos >= 0 else continuation.forced_suffix
             suffix_ids = await self._cached_tokenize(suffix_text)
+            if boundary_ids:
+                b_idx = _find_subsequence(suffix_ids, boundary_ids)
+                if b_idx >= 0:
+                    fork_tc_ids = list(suffix_ids[b_idx + len(boundary_ids) :])
+                    track_tc_prefix = True
             extra["prompt_token_ids"] = [*actor_prompt_ids, *gen_ids, *suffix_ids]
             used_exact_token_ids = True
         elif self.prompt_token_id_renderer is not None:
@@ -728,6 +738,8 @@ class SnapshotForkRunner:
         reported_prompt_tokens: int | None = None
         try:
             async for chunk in iterator:
+                if track_tc_prefix and chunk.token_ids:
+                    fork_tc_ids.extend(chunk.token_ids)
                 if used_exact_token_ids:
                     live_entry = self._actors.get(request_id)
                     if live_entry is None:
@@ -739,15 +751,26 @@ class SnapshotForkRunner:
                     if boundary_ids and len(live_gen_ids) > last_checked_gen_len:
                         prev_len = last_checked_gen_len
                         last_checked_gen_len = len(live_gen_ids)
-                        actor_close_pos, actor_entered = _boundary_status(
-                            live_gen_ids, close_ids, boundary_ids,
-                            close_pos=actor_close_pos, start_from=prev_len,
-                        )
-                        if actor_entered:
-                            if decoded:
-                                stopped_early = True
-                                break
-                            raise ControlRequestClosedError("self-speculation fork superseded by actor tool call")
+                        if actor_boundary_pos < 0:
+                            actor_close_pos, actor_boundary_pos = _boundary_status(
+                                live_gen_ids, close_ids, boundary_ids,
+                                close_pos=actor_close_pos, start_from=prev_len,
+                            )
+                        if actor_boundary_pos >= 0:
+                            if not track_tc_prefix:
+                                superseded = True
+                            else:
+                                actor_tc_tail = live_gen_ids[actor_boundary_pos + len(boundary_ids) :]
+                                superseded = (
+                                    (bool(call_close_ids) and _find_subsequence(actor_tc_tail, call_close_ids) >= 0)
+                                    or (len(actor_tc_tail) > 0 and len(fork_tc_ids) <= len(actor_tc_tail))
+                                    or (len(actor_tc_tail) > 0 and fork_tc_ids[: len(actor_tc_tail)] != actor_tc_tail)
+                                )
+                            if superseded:
+                                if decoded:
+                                    stopped_early = True
+                                    break
+                                raise ControlRequestClosedError("self-speculation fork superseded by actor tool call")
                 if first_chunk_ms is None:
                     first_chunk_ms = (time.perf_counter() - fork_built_at) * 1000
                 output_chunks += int(chunk.has_output)
@@ -913,14 +936,14 @@ def _boundary_status(
     *,
     close_pos: int = -1,
     start_from: int = 0,
-) -> tuple[int, bool]:
+) -> tuple[int, int]:
     if close_ids and close_pos < 0:
         close_pos = _find_subsequence(gen_ids, close_ids, start=max(0, start_from - len(close_ids) + 1))
     if not boundary_ids or (close_ids and close_pos < 0):
-        return close_pos, False
+        return close_pos, -1
     after_close = close_pos + len(close_ids) if close_pos >= 0 else 0
     scan_start = max(after_close, start_from - len(boundary_ids) + 1) if start_from > 0 else after_close
-    return close_pos, _find_subsequence(gen_ids, boundary_ids, start=scan_start) >= 0
+    return close_pos, _find_subsequence(gen_ids, boundary_ids, start=scan_start)
 
 
 def _trailing_exited_tool_calls(
