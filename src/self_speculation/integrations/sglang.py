@@ -1,10 +1,4 @@
-"""Request-scoped boundary drafts for SGLang's NGRAM verifier.
-
-The integration is loaded through SGLang's official ``sglang.srt.plugins``
-entry-point group.  It leaves ordinary NGRAM matching intact and overlays a
-linear boundary draft only for the matching stable request ID.  SGLang then
-verifies that candidate in its normal target-model speculative pass.
-"""
+"""Request-scoped boundary drafts for SGLang's NGRAM verifier."""
 
 from __future__ import annotations
 
@@ -32,13 +26,8 @@ class SGLangIntegrationError(RuntimeError):
 
 
 def _encode_control(payload: Mapping[str, Any]) -> str:
-    raw = json.dumps(
-        {"version": 1, **dict(payload)},
-        ensure_ascii=False,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    encoded = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
-    return SGLANG_CONTROL_PREFIX + encoded
+    raw = json.dumps({"version": 1, **dict(payload)}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return SGLANG_CONTROL_PREFIX + base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
 
 
 def _decode_control(corpus_id: str) -> Mapping[str, Any] | None:
@@ -46,18 +35,11 @@ def _decode_control(corpus_id: str) -> Mapping[str, Any] | None:
         return None
     encoded = corpus_id[len(SGLANG_CONTROL_PREFIX) :]
     try:
-        padding = "=" * (-len(encoded) % 4)
-        value = json.loads(
-            base64.urlsafe_b64decode(encoded + padding).decode("utf-8")
-        )
+        value = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)).decode("utf-8"))
     except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as error:
-        raise SGLangIntegrationError(
-            "invalid self-speculation SGLang control corpus ID"
-        ) from error
+        raise SGLangIntegrationError("invalid self-speculation SGLang control corpus ID") from error
     if not isinstance(value, Mapping) or value.get("version") != 1:
-        raise SGLangIntegrationError(
-            "unsupported self-speculation SGLang control payload"
-        )
+        raise SGLangIntegrationError("unsupported self-speculation SGLang control payload")
     return value
 
 
@@ -92,25 +74,20 @@ def _store(worker: Any, *, required: bool = False) -> BoundaryDraftStore | None:
     return None
 
 
+def _pending_state(worker: Any) -> tuple[dict[str, Any], Any] | None:
+    pending = getattr(worker, _PENDING_ATTRIBUTE, None)
+    lock = getattr(worker, _PENDING_LOCK_ATTRIBUTE, None)
+    return (pending, lock) if isinstance(pending, dict) and lock is not None else None
+
+
 def _worker_init(original: Callable[..., Any], worker: Any, *args: Any, **kwargs: Any) -> Any:
     result = original(worker, *args, **kwargs)
-    draft_token_num = _positive_int(
-        getattr(worker, "draft_token_num", None), "draft_token_num"
-    )
+    draft_token_num = _positive_int(getattr(worker, "draft_token_num", None), "draft_token_num")
     try:
         inject_window = int(os.environ.get("SELF_SPECULATION_INJECT_WINDOW", "200"))
     except ValueError as error:
-        raise SGLangIntegrationError(
-            "SELF_SPECULATION_INJECT_WINDOW must be an integer"
-        ) from error
-    setattr(
-        worker,
-        _STORE_ATTRIBUTE,
-        BoundaryDraftStore(
-            max_draft_tokens=draft_token_num,
-            inject_window=inject_window,
-        ),
-    )
+        raise SGLangIntegrationError("SELF_SPECULATION_INJECT_WINDOW must be an integer") from error
+    setattr(worker, _STORE_ATTRIBUTE, BoundaryDraftStore(max_draft_tokens=draft_token_num, inject_window=inject_window))
     setattr(worker, _PENDING_ATTRIBUTE, {})
     setattr(worker, _PENDING_LOCK_ATTRIBUTE, threading.RLock())
     setattr(worker, _LINEAR_TREE_CACHE_ATTRIBUTE, {})
@@ -119,119 +96,78 @@ def _worker_init(original: Callable[..., Any], worker: Any, *args: Any, **kwargs
 
 def _previous_tokens(worker: Any, batch: Any, index: int) -> list[int]:
     grammar_needs_sync = getattr(batch, "grammar_needs_sync", None)
-    use_previous = bool(getattr(worker, "enable_overlap", False))
+    use_prev = bool(getattr(worker, "enable_overlap", False))
     if callable(grammar_needs_sync):
-        use_previous = use_previous and not grammar_needs_sync()
-    if not use_previous:
+        use_prev = use_prev and not grammar_needs_sync()
+    if not use_prev:
         return []
     lengths = getattr(worker, "prev_accept_lens", ())
-    tokens = getattr(worker, "prev_token_ids", ())
     if index >= len(lengths):
         return []
+    tokens = getattr(worker, "prev_token_ids", ())
     stride = int(worker.draft_token_num)
-    accepted = int(lengths[index])
-    return [
-        int(token)
-        for token in tokens[index * stride : index * stride + accepted]
-    ]
+    return [int(t) for t in tokens[index * stride : index * stride + int(lengths[index])]]
 
 
-def _prepare_draft_tokens(
-    original: Callable[..., Any], worker: Any, batch: Any
-) -> tuple[Any, Any]:
+def _prepare_draft_tokens(original: Callable[..., Any], worker: Any, batch: Any) -> tuple[Any, Any]:
     original_result = original(worker, batch)
     store = _store(worker)
-    if store is None:
+    requests = getattr(batch, "reqs", None) if store is not None else None
+    if store is None or not requests:
         return original_result
-
-    requests = getattr(batch, "reqs", None)
-    if not requests:
-        return original_result
-    pending = getattr(worker, _PENDING_ATTRIBUTE, None)
-    if pending:
-        pending_lock = getattr(worker, _PENDING_LOCK_ATTRIBUTE, None)
-        resolved_pending: list[tuple[Any, Mapping[str, Any]]] = []
-        if pending_lock is not None:
-            with pending_lock:
-                if pending:
-                    for request in requests:
-                        request_id = getattr(request, "rid", None)
-                        if not request_id:
-                            continue
-                        key = request_id if isinstance(request_id, str) else str(request_id)
-                        payload = pending.pop(key, None)
-                        if payload is not None:
-                            resolved_pending.append((request, payload))
-        for request, payload in resolved_pending:
-            store.register_bundle(
-                _control_bundle(payload, prompt_token_count=len(request.origin_input_ids))
-            )
+    if (state := _pending_state(worker)) is not None and state[0]:
+        pending, lock = state
+        resolved: list[tuple[Any, Mapping[str, Any]]] = []
+        with lock:
+            if pending:
+                for request in requests:
+                    if rid := getattr(request, "rid", None):
+                        key = rid if isinstance(rid, str) else str(rid)
+                        if (payload := pending.pop(key, None)) is not None:
+                            resolved.append((request, payload))
+        for request, payload in resolved:
+            store.register_bundle(_control_bundle(payload, prompt_token_count=len(request.origin_input_ids)))
     if not store.has_active_requests:
         return original_result
     draft_token_num = int(worker.draft_token_num)
-
     batch_items: list[tuple[int, str, Sequence[int], int, int]] = []
     for index, request in enumerate(requests):
-        raw_id = getattr(request, "rid", None)
-        if not raw_id:
+        if not (raw_id := getattr(request, "rid", None)):
             continue
         request_id = raw_id if isinstance(raw_id, str) else str(raw_id)
         if not store.has_request(request_id):
             continue
         prompt_len = len(request.origin_input_ids)
         prev = _previous_tokens(worker, batch, index)
-        output_ids = request.output_ids
-        if prev:
-            generated: Sequence[int] = [*output_ids, *prev]
-        else:
-            generated = output_ids
-        batch_items.append(
-            (index, request_id, generated, prompt_len + len(generated), prompt_len)
-        )
-
-    matched = [
-        (index, proposal.token_ids)
-        for index, proposal in store.offer_batch(
-            batch_items, max_tokens=draft_token_num
-        )
-    ]
-
+        generated: Sequence[int] = [*request.output_ids, *prev] if prev else request.output_ids
+        batch_items.append((index, request_id, generated, prompt_len + len(generated), prompt_len))
+    matched = [(i, p.token_ids) for i, p in store.offer_batch(batch_items, max_tokens=draft_token_num)]
     if not matched:
         return original_result
-
     try:
         import numpy as np
     except ImportError as error:  # pragma: no cover - SGLang requires numpy
         raise SGLangIntegrationError("SGLang boundary injection requires numpy") from error
-
     draft_tokens, mask = original_result
     batch_size = len(requests)
     rows = np.array(draft_tokens, copy=True).reshape(batch_size, draft_token_num)
-    trees = np.array(mask, copy=True).reshape(
-        batch_size, draft_token_num, draft_token_num
-    )
+    trees = np.array(mask, copy=True).reshape(batch_size, draft_token_num, draft_token_num)
     tree_cache = getattr(worker, _LINEAR_TREE_CACHE_ATTRIBUTE, None)
     cache_key = (draft_token_num, trees.dtype)
     linear_tree = tree_cache.get(cache_key) if isinstance(tree_cache, dict) else None
     if linear_tree is None:
-        linear_tree = np.tril(
-            np.ones((draft_token_num, draft_token_num), dtype=trees.dtype)
-        )
+        linear_tree = np.tril(np.ones((draft_token_num, draft_token_num), dtype=trees.dtype))
         if isinstance(tree_cache, dict):
             tree_cache[cache_key] = linear_tree
     for index, proposed in matched:
         rows[index, : len(proposed)] = proposed
         if len(proposed) < draft_token_num:
-            # SGLang's NGRAM verifier has a fixed node budget.  Padding remains
-            # correctness-preserving because every node is target-verified.
             rows[index, len(proposed) :] = proposed[-1]
         trees[index] = linear_tree
     return rows.reshape(-1), trees.reshape(-1)
 
 
-def _control_bundle(
-    payload: Mapping[str, Any], *, prompt_token_count: int | None = None
-) -> DraftBundle:
+def _control_bundle(payload: Mapping[str, Any], *, prompt_token_count: int | None = None) -> DraftBundle:
     request_id = str(payload.get("request_id") or "")
     if not request_id:
         raise SGLangIntegrationError("request_id is required")
@@ -250,16 +186,8 @@ def _control_bundle(
             DraftRequest(
                 request_id=request_id,
                 token_ids=_token_ids(raw.get("token_ids"), "token_ids"),
-                boundary=DraftBoundary(
-                    token_ids=_token_ids(
-                        raw.get("boundary_token_ids"), "boundary_token_ids"
-                    )
-                ),
-                prompt_token_count=(
-                    prompt_token_count
-                    if observed_prompt_count is None
-                    else int(observed_prompt_count)
-                ),
+                boundary=DraftBoundary(token_ids=_token_ids(raw.get("boundary_token_ids"), "boundary_token_ids")),
+                prompt_token_count=prompt_token_count if observed_prompt_count is None else int(observed_prompt_count),
                 metadata=dict(metadata),
             )
         )
@@ -271,53 +199,31 @@ def _register_control(worker: Any, payload: Mapping[str, Any]) -> int:
         raise SGLangIntegrationError("expected a replace control payload")
     bundle = _control_bundle(payload)
     store = _store(worker, required=True)
+    assert store is not None
+    state = _pending_state(worker)
     if any(draft.prompt_token_count is None for draft in bundle.drafts):
-        pending = getattr(worker, _PENDING_ATTRIBUTE, None)
-        pending_lock = getattr(worker, _PENDING_LOCK_ATTRIBUTE, None)
-        if not isinstance(pending, dict) or pending_lock is None:
+        if state is None:
             raise SGLangIntegrationError("SGLang pending draft state is unavailable")
         store.clear(bundle.request_id)
-        with pending_lock:
-            pending[bundle.request_id] = dict(payload)
-        return min(
-            max(len(draft.token_ids) for draft in bundle.drafts),
-            store.max_draft_tokens,
-        )
-    pending = getattr(worker, _PENDING_ATTRIBUTE, None)
-    pending_lock = getattr(worker, _PENDING_LOCK_ATTRIBUTE, None)
-    if isinstance(pending, dict) and pending_lock is not None:
-        with pending_lock:
-            pending.pop(bundle.request_id, None)
-    receipt = store.register_bundle(bundle)
-    return int(receipt.draft_token_count or 0)
+        with state[1]:
+            state[0][bundle.request_id] = dict(payload)
+        return min(max(len(d.token_ids) for d in bundle.drafts), store.max_draft_tokens)
+    if state is not None:
+        with state[1]:
+            state[0].pop(bundle.request_id, None)
+    return int(store.register_bundle(bundle).draft_token_count or 0)
 
 
-def _add_external_corpus(
-    original: Callable[..., Any],
-    worker: Any,
-    corpus_id: str,
-    token_chunks: list[list[int]],
-) -> int:
+def _add_external_corpus(original: Callable[..., Any], worker: Any, corpus_id: str, token_chunks: list[list[int]]) -> int:
     control = _decode_control(corpus_id)
-    if control is None:
-        return original(worker, corpus_id, token_chunks)
-    return _register_control(worker, control)
+    return original(worker, corpus_id, token_chunks) if control is None else _register_control(worker, control)
 
 
-def _commit_corpus_load(
-    original: Callable[..., Any],
-    worker: Any,
-    corpus_id: str,
-    loaded_token_count: int,
-) -> Any:
-    if _decode_control(corpus_id) is not None:
-        return None
-    return original(worker, corpus_id, loaded_token_count)
+def _commit_corpus_load(original: Callable[..., Any], worker: Any, corpus_id: str, loaded_token_count: int) -> Any:
+    return None if _decode_control(corpus_id) is not None else original(worker, corpus_id, loaded_token_count)
 
 
-def _remove_external_corpus(
-    original: Callable[..., Any], worker: Any, corpus_id: str
-) -> Any:
+def _remove_external_corpus(original: Callable[..., Any], worker: Any, corpus_id: str) -> Any:
     control = _decode_control(corpus_id)
     if control is None:
         return original(worker, corpus_id)
@@ -326,37 +232,29 @@ def _remove_external_corpus(
     request_id = str(control.get("request_id") or "")
     if not request_id:
         raise SGLangIntegrationError("request_id is required")
-    pending = getattr(worker, _PENDING_ATTRIBUTE, None)
-    pending_lock = getattr(worker, _PENDING_LOCK_ATTRIBUTE, None)
-    if isinstance(pending, dict) and pending_lock is not None:
-        with pending_lock:
-            pending.pop(request_id, None)
-    _store(worker, required=True).clear(request_id)
+    if (state := _pending_state(worker)) is not None:
+        with state[1]:
+            state[0].pop(request_id, None)
+    store = _store(worker, required=True)
+    assert store is not None
+    store.clear(request_id)
     return None
 
 
 def _clear_cache_pool(original: Callable[..., Any], worker: Any) -> Any:
     result = original(worker)
-    store = _store(worker)
-    if store is not None:
+    if (store := _store(worker)) is not None:
         store.clear_all()
-    pending = getattr(worker, _PENDING_ATTRIBUTE, None)
-    pending_lock = getattr(worker, _PENDING_LOCK_ATTRIBUTE, None)
-    if isinstance(pending, dict) and pending_lock is not None:
-        with pending_lock:
-            pending.clear()
+    if (state := _pending_state(worker)) is not None:
+        with state[1]:
+            state[0].clear()
     return result
 
 
 def _external_corpus_manager_add(
-    original: Callable[..., Any],
-    manager: Any,
-    request: Any,
-    *,
-    _output_type: Any = None,
+    original: Callable[..., Any], manager: Any, request: Any, *, _output_type: Any = None
 ) -> Any:
     """Register tiny control payloads without occupying the corpus load slot."""
-
     corpus_id = str(getattr(request, "corpus_id", "") or "")
     if _decode_control(corpus_id) is None:
         return original(manager, request)
@@ -365,9 +263,7 @@ def _external_corpus_manager_add(
 
         _output_type = AddExternalCorpusReqOutput
     try:
-        loaded = manager._worker.add_external_corpus(
-            corpus_id, list(getattr(request, "token_chunks", None) or ())
-        )
+        loaded = manager._worker.add_external_corpus(corpus_id, list(getattr(request, "token_chunks", None) or ()))
         manager._worker.commit_corpus_load(corpus_id, loaded)
         return _output_type(
             success=True,
@@ -381,30 +277,12 @@ def _external_corpus_manager_add(
 
 _HOOKS = (
     ("sglang.srt.speculative.ngram_worker.NGRAMWorker.__init__", _worker_init),
-    (
-        "sglang.srt.speculative.ngram_worker.NGRAMWorker._prepare_draft_tokens",
-        _prepare_draft_tokens,
-    ),
-    (
-        "sglang.srt.speculative.ngram_worker.NGRAMWorker.add_external_corpus",
-        _add_external_corpus,
-    ),
-    (
-        "sglang.srt.speculative.ngram_worker.NGRAMWorker.commit_corpus_load",
-        _commit_corpus_load,
-    ),
-    (
-        "sglang.srt.speculative.ngram_worker.NGRAMWorker.remove_external_corpus",
-        _remove_external_corpus,
-    ),
-    (
-        "sglang.srt.speculative.ngram_worker.NGRAMWorker.clear_cache_pool",
-        _clear_cache_pool,
-    ),
-    (
-        "sglang.srt.speculative.external_corpus_manager.ExternalCorpusManager.add",
-        _external_corpus_manager_add,
-    ),
+    ("sglang.srt.speculative.ngram_worker.NGRAMWorker._prepare_draft_tokens", _prepare_draft_tokens),
+    ("sglang.srt.speculative.ngram_worker.NGRAMWorker.add_external_corpus", _add_external_corpus),
+    ("sglang.srt.speculative.ngram_worker.NGRAMWorker.commit_corpus_load", _commit_corpus_load),
+    ("sglang.srt.speculative.ngram_worker.NGRAMWorker.remove_external_corpus", _remove_external_corpus),
+    ("sglang.srt.speculative.ngram_worker.NGRAMWorker.clear_cache_pool", _clear_cache_pool),
+    ("sglang.srt.speculative.external_corpus_manager.ExternalCorpusManager.add", _external_corpus_manager_add),
 )
 
 
@@ -415,16 +293,13 @@ def _register_hooks(registry: Any, around: Any) -> None:
 
 def install_sglang_plugin() -> bool:
     """Register hooks through SGLang's official general-plugin interface."""
-
     global _PLUGIN_REGISTERED
     if _PLUGIN_REGISTERED:
         return False
     try:
         from sglang.srt.plugins.hook_registry import HookRegistry, HookType
     except ImportError as error:  # pragma: no cover - optional SGLang dependency
-        raise ImportError(
-            "SGLang D3 integration requires a build with sglang.srt.plugins"
-        ) from error
+        raise ImportError("SGLang D3 integration requires a build with sglang.srt.plugins") from error
     _register_hooks(HookRegistry, HookType.AROUND)
     _PLUGIN_REGISTERED = True
     return True
@@ -453,27 +328,17 @@ class SGLangHTTPDraftFeedback(HTTPDraftFeedback):
                     "request_id": bundle.request_id,
                     "drafts": [
                         {
-                            "token_ids": list(draft.token_ids),
-                            "boundary_token_ids": list(
-                                draft.boundary.token_ids
-                                if draft.boundary is not None
-                                else ()
-                            ),
-                            "prompt_token_count": draft.prompt_token_count,
-                            "metadata": dict(draft.metadata),
+                            "token_ids": list(d.token_ids),
+                            "boundary_token_ids": list(d.boundary.token_ids if d.boundary is not None else ()),
+                            "prompt_token_count": d.prompt_token_count,
+                            "metadata": dict(d.metadata),
                         }
-                        for draft in bundle.drafts
+                        for d in bundle.drafts
                     ],
                 }
             ),
-            # The native route currently requires documents even though the
-            # plugin transports exact IDs in corpus_id.  This token is ignored.
             "documents": ["_"],
         }
 
     def clear_payload(self, request_id: str) -> Mapping[str, Any]:
-        return {
-            "corpus_id": _encode_control(
-                {"op": "clear", "request_id": request_id}
-            )
-        }
+        return {"corpus_id": _encode_control({"op": "clear", "request_id": request_id})}

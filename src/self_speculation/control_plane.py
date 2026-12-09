@@ -233,6 +233,7 @@ class CandidateBundleBuilder:
         tuple[object, ...],
         tuple[str, tuple[int, ...], DraftBoundary | None],
     ] = field(default_factory=dict, init=False, repr=False)
+    _boundary_cache: dict[str, tuple[int, ...]] = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.max_candidates <= 0:
@@ -308,7 +309,7 @@ class CandidateBundleBuilder:
             ),
             tokenizer=self.tokenizer,
             boundary_resolver=(
-                (lambda _: DraftBoundary(text=resolved_boundary))
+                (lambda _: DraftBoundary(text=resolved_boundary, token_ids=self._boundary_cache.get(resolved_boundary, ())))
                 if resolved_boundary is not None
                 else default_draft_boundary
             ),
@@ -369,6 +370,8 @@ class CandidateBundleBuilder:
                     prompt_token_count=prompt_token_count,
                     metadata=metadata,
                 )
+                if resolved_boundary is not None and draft.boundary and draft.boundary.token_ids and len(self._boundary_cache) < 64:
+                    self._boundary_cache[resolved_boundary] = draft.boundary.token_ids
                 if cache_key is not None:
                     self._draft_cache.pop(cache_key, None)
                     self._draft_cache[cache_key] = (draft.text, draft.token_ids, draft.boundary)
@@ -949,14 +952,15 @@ class SnapshotForkRunner:
                 f"draft_boundary must match the selected tool-call format: expected {continuation.boundary!r}"
             )
         calls = _coerce_tool_call_arguments(decoded, actor_request.tools, format_name=format_name)
+        draft_boundary_ids = boundary_ids if boundary_ids else await self._cached_tokenize(boundary_text)
         draft_builder = ToolCallDraftBuilder(
             formatter=(
                 self.formatter_registry.formatter(format_name)
                 if resolution is not None
                 else format_tool_call_draft
             ),
-            tokenizer=self.tokenizer,
-            boundary_resolver=lambda _: DraftBoundary(text=boundary_text),
+            tokenizer=self._cached_tokenize,
+            boundary_resolver=lambda _: DraftBoundary(text=boundary_text, token_ids=draft_boundary_ids),
             max_draft_tokens=effective_max_draft_tokens,
         )
         candidate_id = "self:" + hashlib.sha256(
