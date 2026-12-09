@@ -203,19 +203,16 @@ class DraftVerificationOutcome:
             if not isinstance(srcs, (list, tuple)):
                 raise ValueError("verification sources must be an array")
             cid_val = raw_step.get("candidate_id")
-            steps.append(
-                DraftVerificationStep(
-                    drafted_tokens=int(raw_step.get("drafted_tokens") or 0),
-                    accepted_tokens=int(raw_step.get("accepted_tokens") or 0),
-                    candidate_index=int(raw_step.get("candidate_index") or 0),
-                    candidate_id=str(cid_val) if cid_val is not None else None,
-                    candidate_ids=tuple(str(v) for v in cids),
-                    sources=tuple(str(v) for v in srcs),
-                )
-            )
+            steps.append(DraftVerificationStep(
+                drafted_tokens=int(raw_step.get("drafted_tokens") or 0),
+                accepted_tokens=int(raw_step.get("accepted_tokens") or 0),
+                candidate_index=int(raw_step.get("candidate_index") or 0),
+                candidate_id=str(cid_val) if cid_val is not None else None,
+                candidate_ids=tuple(str(v) for v in cids),
+                sources=tuple(str(v) for v in srcs),
+            ))
         outcome = cls(
-            request_id=request_id,
-            steps=tuple(steps),
+            request_id=request_id, steps=tuple(steps),
             unresolved_proposals=int(value.get("unresolved_proposals") or 0),
             unresolved_draft_tokens=int(value.get("unresolved_draft_tokens") or 0),
         )
@@ -301,11 +298,7 @@ class ToolCallDraftBuilder:
                 raise ValueError("draft boundary tokenized to an empty sequence")
             boundary = DraftBoundary(text=boundary.text, token_ids=encoded_boundary)
         return DraftRequest(
-            request_id=request_id,
-            text=text,
-            token_ids=token_ids,
-            boundary=boundary,
-            prompt_token_count=prompt_token_count,
-            tool_calls=tool_calls,
+            request_id=request_id, text=text, token_ids=token_ids, boundary=boundary,
+            prompt_token_count=prompt_token_count, tool_calls=tool_calls,
             metadata={"formats": tuple(c.format for c in tool_calls), **dict(metadata or {})},
         )

@@ -8,7 +8,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Callable, Protocol, runtime_checkable
 
-from ..models import StreamChunk, ToolCall, ToolCallDelta
+from ..models import StreamChunk, ToolCall, ToolCallDelta, json_dumps_bytes, json_loads
 
 
 @runtime_checkable
@@ -114,21 +114,10 @@ def _merge_fragment(current: str, fragment: str) -> str:
 
 def _fingerprint(tool_call: ToolCall) -> tuple[object, ...]:
     try:
-        arguments = json.dumps(
-            tool_call.arguments,
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        )
+        arguments: object = json_dumps_bytes(tool_call.arguments, sort_keys=True)
     except (TypeError, ValueError):
         arguments = repr(tool_call.arguments)
-    return (
-        tool_call.format,
-        tool_call.index,
-        tool_call.call_id,
-        tool_call.name,
-        arguments,
-    )
+    return (tool_call.format, tool_call.index, tool_call.call_id, tool_call.name, arguments)
 
 
 class StreamingToolCallDecoder:
@@ -180,19 +169,15 @@ class StreamingToolCallDecoder:
                 arguments: object = {}
             else:
                 try:
-                    arguments = json.loads(raw_arguments)
+                    arguments = json_loads(raw_arguments)
                 except json.JSONDecodeError:
                     continue
                 if not isinstance(arguments, (dict, list)) and not final:
                     continue
             calls.append(
                 ToolCall(
-                    name=state.name,
-                    arguments=arguments,
-                    call_id=state.call_id,
-                    index=index,
-                    format="structured",
-                    raw=state.arguments,
+                    name=state.name, arguments=arguments, call_id=state.call_id,
+                    index=index, format="structured", raw=state.arguments,
                 )
             )
         return self._new(calls)
@@ -200,16 +185,9 @@ class StreamingToolCallDecoder:
     def _text_calls(self) -> tuple[ToolCall, ...]:
         if self._structured_seen:
             return ()
-        candidates = (
-            (self._locked_parser,)
-            if self._locked_parser is not None
-            else self.parsers
-        )
+        candidates = (self._locked_parser,) if self._locked_parser is not None else self.parsers
         for parser in candidates:
-            if parser is None:
-                continue
-            calls = tuple(parser.parse(self.buffer))
-            if calls:
+            if parser is not None and (calls := tuple(parser.parse(self.buffer))):
                 self._locked_parser = parser
                 return self._new(calls)
         return ()

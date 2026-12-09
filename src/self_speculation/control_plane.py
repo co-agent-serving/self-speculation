@@ -299,7 +299,7 @@ class CandidateBundleBuilder:
             cache_key: tuple[object, ...] | None = None
             if self.max_cached_drafts > 0:
                 try:
-                    args_key = json.dumps(call.arguments, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                    args_key = json_dumps_bytes(call.arguments, sort_keys=True)
                     cache_key = (format_name, resolved_boundary, max_draft_tokens, resolution is not None, name, args_key)
                 except (TypeError, ValueError):
                     pass
@@ -605,19 +605,14 @@ class SnapshotForkRunner:
         probe_attempt = _positive_integer(snapshot_payload.get("attempt"), field="snapshot.attempt", fallback=1)
         requested_profile, _ = _requested_profile(options)
         resolution, format_name = _resolve_protocol(
-            self.profile_registry,
-            profile=requested_profile,
-            model_name=actor_request.model,
-            format_name=options.get("draft_format"),
-            chat_template=_chat_template(payload),
+            self.profile_registry, profile=requested_profile, model_name=actor_request.model,
+            format_name=options.get("draft_format"), chat_template=_chat_template(payload),
             default_format=self.default_format,
         )
         if not format_name:
             raise ValueError("draft_format must not be empty")
         if resolution is not None and not (resolution.profile.capabilities.d1 and resolution.profile.capabilities.d3):
-            raise ValueError(
-                f"tool-call profile {resolution.profile.profile_id!r} does not support the D1-to-D3 fork path"
-            )
+            raise ValueError(f"tool-call profile {resolution.profile.profile_id!r} does not support the D1-to-D3 fork path")
         forced_prefix_val = options.get("forced_prefix")
         forced_prefix = str(forced_prefix_val) if forced_prefix_val is not None else None
         max_tokens = _positive_integer(options.get("max_tokens"), field="max_tokens", fallback=384)
@@ -628,20 +623,14 @@ class SnapshotForkRunner:
         if require_logprobs and not self.engine.capabilities.logprobs:
             raise ValueError(f"engine {self.engine.name!r} does not expose token logprobs")
 
-        profile_renderer = (
-            self.prompt_renderers.get(resolution.profile.prompt_renderer)
-            if resolution is not None
-            else None
-        )
+        profile_renderer = self.prompt_renderers.get(resolution.profile.prompt_renderer) if resolution is not None else None
         if (
             actor_request.prompt is None
             and resolution is not None
             and resolution.profile.prompt_renderer not in {"configured_tools", "native_tools"}
             and profile_renderer is None
         ):
-            raise ValueError(
-                f"tool-call profile {resolution.profile.profile_id!r} requires prompt renderer {resolution.profile.prompt_renderer!r}"
-            )
+            raise ValueError(f"tool-call profile {resolution.profile.profile_id!r} requires prompt renderer {resolution.profile.prompt_renderer!r}")
 
         entry = self._actors.get(request_id)
         actor_prompt_ids = entry.prompt_ids if (entry is not None and actor_request.prompt is None) else None
@@ -651,42 +640,21 @@ class SnapshotForkRunner:
                 decoded_tail = await decoded_tail
             base_prompt = str(decoded_tail or "")
         else:
-            renderer_key = (
-                resolution.profile.prompt_renderer
-                if resolution is not None and profile_renderer is not None
-                else "__default__"
-            )
+            renderer_key = resolution.profile.prompt_renderer if (resolution is not None and profile_renderer is not None) else "__default__"
             base_prompt = await self._render_base_cached(
-                actor_request,
-                renderer=profile_renderer or self.prompt_renderer,
-                renderer_key=renderer_key,
+                actor_request, renderer=profile_renderer or self.prompt_renderer, renderer_key=renderer_key
             )
 
         continuation = self.continuation_planner.plan(
-            base_prompt,
-            snapshot,
-            tool_format=format_name,
-            forced_prefix=forced_prefix,
+            base_prompt, snapshot, tool_format=format_name, forced_prefix=forced_prefix,
             profile=resolution.profile if resolution is not None else None,
         )
         raw_stop = options.get("stop")
-        stop_sequences = (
-            tuple(str(item) for item in raw_stop if str(item))
-            if isinstance(raw_stop, (list, tuple))
-            else ()
-        )
+        stop_sequences = tuple(str(item) for item in raw_stop if str(item)) if isinstance(raw_stop, (list, tuple)) else ()
         raw_max_calls = options.get("max_calls")
-        max_calls = (
-            _positive_integer(raw_max_calls, field="max_calls", fallback=0)
-            if raw_max_calls is not None
-            else None
-        )
+        max_calls = _positive_integer(raw_max_calls, field="max_calls", fallback=0) if raw_max_calls is not None else None
         extra: dict[str, Any] = {"logprobs": True, "top_logprobs": 1} if require_logprobs else {}
-        close_text = (
-            resolution.profile.close_text
-            if resolution is not None
-            else tool_call_syntax(continuation.tool_format).close
-        )
+        close_text = resolution.profile.close_text if resolution is not None else tool_call_syntax(continuation.tool_format).close
         if (close_text or continuation.boundary) and self.engine.capabilities.stop_str_in_output:
             extra.setdefault("skip_special_tokens", False)
         if max_calls == 1 and not stop_sequences and close_text and self.engine.capabilities.stop_str_in_output:
@@ -743,11 +711,7 @@ class SnapshotForkRunner:
             decoder_name = resolution.profile.parser
         decoder = self.parser_registry.decoder(decoder_name, initial_text=continuation.decoder_prefix)
         effective_max_draft_tokens = min(
-            _positive_integer(
-                options.get("max_draft_tokens"),
-                field="max_draft_tokens",
-                fallback=self.max_draft_tokens,
-            ),
+            _positive_integer(options.get("max_draft_tokens"), field="max_draft_tokens", fallback=self.max_draft_tokens),
             self.max_draft_tokens,
         )
         inner_prefix = (
@@ -847,37 +811,28 @@ class SnapshotForkRunner:
         if not decoded:
             raise ValueError("self-speculation fork produced no complete tool call")
         cache_evidence = verify_fork_cache(
-            self.engine,
-            self.cache_policy,
-            reused_tokens=cache_read_tokens,
+            self.engine, self.cache_policy, reused_tokens=cache_read_tokens,
             prompt_tokens=context_budget.prompt_tokens if context_budget is not None else reported_prompt_tokens,
         )
         boundary_text = str(options.get("draft_boundary") or continuation.boundary)
         if boundary_text != continuation.boundary:
-            raise ValueError(
-                f"draft_boundary must match the selected tool-call format: expected {continuation.boundary!r}"
-            )
+            raise ValueError(f"draft_boundary must match the selected tool-call format: expected {continuation.boundary!r}")
         calls = _coerce_tool_call_arguments(decoded, actor_request.tools, format_name=format_name)
         draft_boundary_ids = boundary_ids if boundary_ids else await self._cached_tokenize(boundary_text)
         draft_builder = ToolCallDraftBuilder(
-            formatter=(
-                self.formatter_registry.formatter(format_name)
-                if resolution is not None
-                else format_tool_call_draft
-            ),
+            formatter=self.formatter_registry.formatter(format_name) if resolution is not None else format_tool_call_draft,
             tokenizer=self._cached_tokenize,
             boundary_resolver=lambda _: DraftBoundary(text=boundary_text, token_ids=draft_boundary_ids),
             max_draft_tokens=effective_max_draft_tokens,
         )
-        candidate_id = "self:" + hashlib.sha256(
-            json.dumps(
+        try:
+            raw_sig = json_dumps_bytes([(call.name, call.arguments) for call in calls], sort_keys=True)
+        except (TypeError, ValueError):
+            raw_sig = json.dumps(
                 [(call.name, call.arguments) for call in calls],
-                ensure_ascii=False,
-                sort_keys=True,
-                separators=(",", ":"),
-                default=repr,
+                ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=repr,
             ).encode("utf-8")
-        ).hexdigest()[:16]
+        candidate_id = "self:" + hashlib.sha256(raw_sig).hexdigest()[:16]
         fork_completed_at = time.perf_counter()
         logprob_values = [t.logprob for t in logprob_tokens if t.logprob is not None and math.isfinite(t.logprob)]
         logprob_tuple = tuple(logprob_tokens)
@@ -1499,10 +1454,15 @@ def _metadata_array(value: Any) -> tuple[Any, ...]:
 
 
 def _unique_metadata(values: tuple[Any, ...]) -> tuple[Any, ...]:
+    if len(values) <= 1:
+        return values
     unique: list[Any] = []
-    seen: set[str] = set()
+    seen: set[bytes | str] = set()
     for value in values:
-        key = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=repr)
+        try:
+            key: bytes | str = json_dumps_bytes(value, sort_keys=True)
+        except (TypeError, ValueError):
+            key = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=repr)
         if key not in seen:
             seen.add(key)
             unique.append(value)

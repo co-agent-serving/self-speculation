@@ -13,10 +13,10 @@ except ImportError:  # pragma: no cover - optional fast path
     _orjson = None  # type: ignore[assignment]
 
 
-def json_dumps_bytes(value: Any) -> bytes:
+def json_dumps_bytes(value: Any, *, sort_keys: bool = False) -> bytes:
     if _orjson is not None:
-        return _orjson.dumps(value)
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        return _orjson.dumps(value, option=_orjson.OPT_SORT_KEYS if sort_keys else 0)
+    return json.dumps(value, ensure_ascii=False, sort_keys=sort_keys, separators=(",", ":")).encode("utf-8")
 
 
 def json_loads(data: str | bytes) -> Any:

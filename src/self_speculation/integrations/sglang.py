@@ -11,6 +11,7 @@ from typing import Any
 
 from ..drafts import BoundaryDraftStore, DraftBoundary, DraftBundle, DraftRequest
 from ..drafts.http import HTTPDraftFeedback
+from ..models import json_dumps_bytes, json_loads
 
 
 SGLANG_CONTROL_PREFIX = "self-speculation:v1:"
@@ -26,7 +27,7 @@ class SGLangIntegrationError(RuntimeError):
 
 
 def _encode_control(payload: Mapping[str, Any]) -> str:
-    raw = json.dumps({"version": 1, **dict(payload)}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    raw = json_dumps_bytes({"version": 1, **dict(payload)})
     return SGLANG_CONTROL_PREFIX + base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
 
 
@@ -35,7 +36,7 @@ def _decode_control(corpus_id: str) -> Mapping[str, Any] | None:
         return None
     encoded = corpus_id[len(SGLANG_CONTROL_PREFIX) :]
     try:
-        value = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)).decode("utf-8"))
+        value = json_loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
     except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as error:
         raise SGLangIntegrationError("invalid self-speculation SGLang control corpus ID") from error
     if not isinstance(value, Mapping) or value.get("version") != 1:

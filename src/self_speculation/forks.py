@@ -9,14 +9,8 @@ from typing import Any, Awaitable, Callable, Mapping, Protocol, runtime_checkabl
 from .models import InferenceRequest, StreamSnapshot
 
 
-PromptRenderer = Callable[
-    [InferenceRequest],
-    str | Awaitable[str],
-]
-RequestFactory = Callable[
-    [InferenceRequest, StreamSnapshot],
-    InferenceRequest | Awaitable[InferenceRequest],
-]
+PromptRenderer = Callable[[InferenceRequest], str | Awaitable[str]]
+RequestFactory = Callable[[InferenceRequest, StreamSnapshot], InferenceRequest | Awaitable[InferenceRequest]]
 
 
 class ForkBuildError(ValueError):
@@ -27,28 +21,17 @@ class ForkBuildError(ValueError):
 class ForkRequestBuilder(Protocol):
     name: str
 
-    async def build(
-        self,
-        main_request: InferenceRequest,
-        snapshot: StreamSnapshot,
-    ) -> InferenceRequest:
-        ...
+    async def build(self, main_request: InferenceRequest, snapshot: StreamSnapshot) -> InferenceRequest: ...
 
 
 async def _resolve(value: Any) -> Any:
-    if inspect.isawaitable(value):
-        return await value
-    return value
+    return await value if inspect.isawaitable(value) else value
 
 
 async def render_fork_base(
-    main_request: InferenceRequest,
-    *,
-    base_prompt: str | None = None,
-    prompt_renderer: PromptRenderer | None = None,
+    main_request: InferenceRequest, *, base_prompt: str | None = None, prompt_renderer: PromptRenderer | None = None
 ) -> str:
     """Render the exact shared Actor prefix before generated output."""
-
     if base_prompt is not None and prompt_renderer is not None:
         raise ValueError("base_prompt and prompt_renderer are mutually exclusive")
     if base_prompt is not None:
@@ -60,9 +43,7 @@ async def render_fork_base(
         return rendered
     if main_request.prompt is not None:
         return main_request.prompt
-    raise ForkBuildError(
-        "chat requests need base_prompt or prompt_renderer for a prefix fork"
-    )
+    raise ForkBuildError("chat requests need base_prompt or prompt_renderer for a prefix fork")
 
 
 @dataclass(slots=True)
@@ -98,17 +79,9 @@ class PrefixForkBuilder:
 
     async def render_base(self, main_request: InferenceRequest) -> str:
         """Render only the shared Actor prefix, before observed output."""
-        return await render_fork_base(
-            main_request,
-            base_prompt=self.base_prompt,
-            prompt_renderer=self.prompt_renderer,
-        )
+        return await render_fork_base(main_request, base_prompt=self.base_prompt, prompt_renderer=self.prompt_renderer)
 
-    async def build(
-        self,
-        main_request: InferenceRequest,
-        snapshot: StreamSnapshot,
-    ) -> InferenceRequest:
+    async def build(self, main_request: InferenceRequest, snapshot: StreamSnapshot) -> InferenceRequest:
         base = await self.render_base(main_request)
         observed = snapshot.generated_text if self.include_observed else ""
         return InferenceRequest(
@@ -130,16 +103,8 @@ class CallableForkBuilder:
     factory: RequestFactory
     name: str = "callable"
 
-    async def build(
-        self,
-        main_request: InferenceRequest,
-        snapshot: StreamSnapshot,
-    ) -> InferenceRequest:
+    async def build(self, main_request: InferenceRequest, snapshot: StreamSnapshot) -> InferenceRequest:
         request = await _resolve(self.factory(main_request, snapshot))
         if not isinstance(request, InferenceRequest):
             raise ForkBuildError("fork request factory must return InferenceRequest")
-        return (
-            request
-            if request.parent_request_id is not None
-            else request.with_changes(parent_request_id=main_request.request_id)
-        )
+        return request if request.parent_request_id is not None else request.with_changes(parent_request_id=main_request.request_id)
