@@ -47,6 +47,13 @@ from .protocols import (
 )
 
 
+DEFAULT_FORK_MAX_TOKENS = 384
+MAX_PREWARM_WAIT_SECONDS = 4.0
+ACTOR_PROMPT_TAIL_TOKENS = 24
+MAX_TRAILING_TOKENS_AFTER_CALL = 3
+CANDIDATE_ID_HASH_LENGTH = 16
+
+
 class ControlRequestClosedError(RuntimeError):
     """A late control update targeted a request that was already cleared."""
 
@@ -565,7 +572,7 @@ class SnapshotForkRunner:
             wait_s = self.prewarm_wait_s
             raw_wait_ms = options.get("prewarm_wait_ms")
             if isinstance(raw_wait_ms, (int, float)) and not isinstance(raw_wait_ms, bool) and raw_wait_ms > 0:
-                wait_s = max(wait_s, min(4.0, float(raw_wait_ms) / 1000.0))
+                wait_s = max(wait_s, min(MAX_PREWARM_WAIT_SECONDS, float(raw_wait_ms) / 1000.0))
             if wait_s > 0:
                 wait_t0 = time.perf_counter()
                 await self._wait_for_prewarmed_context(request_id, wait_s)
@@ -594,7 +601,7 @@ class SnapshotForkRunner:
             raise ValueError(f"tool-call profile {resolution.profile.profile_id!r} does not support the D1-to-D3 fork path")
         forced_prefix_val = options.get("forced_prefix")
         forced_prefix = str(forced_prefix_val) if forced_prefix_val is not None else None
-        max_tokens = _positive_integer(options.get("max_tokens"), field="max_tokens", fallback=384)
+        max_tokens = _positive_integer(options.get("max_tokens"), field="max_tokens", fallback=DEFAULT_FORK_MAX_TOKENS)
         temperature = float(options.get("temperature", 0.0))
         if temperature < 0:
             raise ValueError("temperature must be non-negative")
@@ -617,7 +624,7 @@ class SnapshotForkRunner:
             if entry.prompt_text is not None:
                 base_prompt = entry.prompt_text
             else:
-                decoded_tail = self.token_decoder(actor_prompt_ids[-24:])
+                decoded_tail = self.token_decoder(actor_prompt_ids[-ACTOR_PROMPT_TAIL_TOKENS:])
                 if inspect.isawaitable(decoded_tail):
                     decoded_tail = await decoded_tail
                 base_prompt = entry.prompt_text = str(decoded_tail or "")
@@ -769,7 +776,7 @@ class SnapshotForkRunner:
                             not close_text
                             or close_text in chunk.text
                             or close_text in trailing_after_call
-                            or trailing_tokens >= 3
+                            or trailing_tokens >= MAX_TRAILING_TOKENS_AFTER_CALL
                         )
                     )
                     if (
@@ -817,7 +824,7 @@ class SnapshotForkRunner:
                 [(call.name, call.arguments) for call in calls],
                 ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=repr,
             ).encode("utf-8")
-        candidate_id = "self:" + hashlib.sha256(raw_sig).hexdigest()[:16]
+        candidate_id = "self:" + hashlib.sha256(raw_sig).hexdigest()[:CANDIDATE_ID_HASH_LENGTH]
         fork_completed_at = time.perf_counter()
         logprob_values = [t.logprob for t in logprob_tokens if t.logprob is not None and math.isfinite(t.logprob)]
         logprob_tuple = tuple(logprob_tokens)
