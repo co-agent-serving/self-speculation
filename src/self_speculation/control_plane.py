@@ -159,19 +159,17 @@ def _action_identity(value: Any, *, candidate_id: str) -> dict[str, Any] | None:
         version = int(value.get("version", 1))
     except (TypeError, ValueError) as error:
         raise ValueError("candidate.action_identity.version must be an integer") from error
-    if version != 1:
-        raise ValueError("candidate.action_identity.version must be 1")
     predicted = str(value.get("predicted_action_id") or "").strip()
     execution = str(value.get("execution_action_id") or "").strip()
     projected = value.get("projected")
+    if version != 1:
+        raise ValueError("candidate.action_identity.version must be 1")
     if not predicted or not execution:
         raise ValueError("candidate.action_identity action IDs must not be empty")
     if predicted != candidate_id:
         raise ValueError("candidate.id must equal its predicted_action_id")
-    if not isinstance(projected, bool):
-        raise ValueError("candidate.action_identity.projected must be a boolean")
-    if projected != (predicted != execution):
-        raise ValueError("candidate.action_identity projection flag is inconsistent")
+    if not isinstance(projected, bool) or projected != (predicted != execution):
+        raise ValueError("candidate.action_identity projection flag is invalid or inconsistent")
     return {"version": version, "predicted_action_id": predicted, "execution_action_id": execution, "projected": projected}
 
 
@@ -648,6 +646,7 @@ class SnapshotForkRunner:
         used_exact_token_ids = False
         close_ids: tuple[int, ...] = ()
         boundary_ids: tuple[int, ...] = ()
+        actor_close_pos = -1
         last_checked_gen_len = 0
         if actor_prompt_ids is not None and entry is not None:
             gen_ids = list(entry.generated_ids)
@@ -660,10 +659,10 @@ class SnapshotForkRunner:
                 if envelope is not None:
                     close_ids = await self._cached_tokenize(envelope.close)
             boundary_ids = await self._cached_tokenize(continuation.boundary)
-            close_pos, entered = _boundary_status(gen_ids, close_ids, boundary_ids)
+            actor_close_pos, entered = _boundary_status(gen_ids, close_ids, boundary_ids)
             if entered:
                 raise ControlRequestClosedError("self-speculation fork superseded by actor tool call")
-            suffix_text = continuation.decoder_prefix if close_pos >= 0 else continuation.forced_suffix
+            suffix_text = continuation.decoder_prefix if actor_close_pos >= 0 else continuation.forced_suffix
             suffix_ids = await self._cached_tokenize(suffix_text)
             extra["prompt_token_ids"] = [*actor_prompt_ids, *gen_ids, *suffix_ids]
             used_exact_token_ids = True
@@ -727,16 +726,18 @@ class SnapshotForkRunner:
                             break
                         raise ControlRequestClosedError(f"self-speculation request {request_id!r} closed")
                     live_gen_ids = live_entry.generated_ids
-                    if (
-                        decoded
-                        and (max_calls is None or len(decoded) < max_calls)
-                        and boundary_ids
-                        and len(live_gen_ids) > last_checked_gen_len
-                    ):
+                    if boundary_ids and len(live_gen_ids) > last_checked_gen_len:
+                        prev_len = last_checked_gen_len
                         last_checked_gen_len = len(live_gen_ids)
-                        if _boundary_status(live_gen_ids, close_ids, boundary_ids)[1]:
-                            stopped_early = True
-                            break
+                        actor_close_pos, actor_entered = _boundary_status(
+                            live_gen_ids, close_ids, boundary_ids,
+                            close_pos=actor_close_pos, start_from=prev_len,
+                        )
+                        if actor_entered:
+                            if decoded:
+                                stopped_early = True
+                                break
+                            raise ControlRequestClosedError("self-speculation fork superseded by actor tool call")
                 if first_chunk_ms is None:
                     first_chunk_ms = (time.perf_counter() - fork_built_at) * 1000
                 output_chunks += int(chunk.has_output)
@@ -877,13 +878,13 @@ class SnapshotForkRunner:
         )
 
 
-def _find_subsequence(haystack: Sequence[int], needle: Sequence[int]) -> int:
+def _find_subsequence(haystack: Sequence[int], needle: Sequence[int], start: int = 0) -> int:
     if not needle or len(needle) > len(haystack):
         return -1
     first, width, limit = needle[0], len(needle), len(haystack) - len(needle) + 1
     needle_list = list(needle)
     hay_list = haystack if isinstance(haystack, list) else list(haystack)
-    idx = 0
+    idx = max(0, start)
     while idx < limit:
         try:
             pos = hay_list.index(first, idx, limit)
@@ -899,12 +900,17 @@ def _boundary_status(
     gen_ids: Sequence[int],
     close_ids: Sequence[int],
     boundary_ids: Sequence[int],
+    *,
+    close_pos: int = -1,
+    start_from: int = 0,
 ) -> tuple[int, bool]:
-    close_pos = _find_subsequence(gen_ids, close_ids) if close_ids else -1
+    if close_ids and close_pos < 0:
+        close_pos = _find_subsequence(gen_ids, close_ids, start=max(0, start_from - len(close_ids) + 1))
     if not boundary_ids or (close_ids and close_pos < 0):
         return close_pos, False
-    start = close_pos + len(close_ids) if close_pos >= 0 else 0
-    return close_pos, _find_subsequence(gen_ids[start:], boundary_ids) >= 0
+    after_close = close_pos + len(close_ids) if close_pos >= 0 else 0
+    scan_start = max(after_close, start_from - len(boundary_ids) + 1) if start_from > 0 else after_close
+    return close_pos, _find_subsequence(gen_ids, boundary_ids, start=scan_start) >= 0
 
 
 def _trailing_exited_tool_calls(
@@ -1402,48 +1408,34 @@ def install_self_speculation_routes(
     return True
 
 
-def _actor_request(
-    request_id: str, payload: Mapping[str, Any], context: Mapping[str, Any]
-) -> InferenceRequest:
-    model_payload = payload.get("model") or {}
+def _actor_request(request_id: str, payload: Mapping[str, Any], context: Mapping[str, Any]) -> InferenceRequest:
+    model_payload, provider_payload = payload.get("model") or {}, context.get("provider_payload") or {}
     if not isinstance(model_payload, Mapping):
         raise ValueError("model must be an object")
-    model = str(model_payload.get("id") or "").strip() or None
-    provider_payload = context.get("provider_payload") or {}
     if not isinstance(provider_payload, Mapping):
         raise ValueError("context.provider_payload must be an object")
-    if provider_model := str(provider_payload.get("model") or "").strip():
-        model = provider_model
+    model = str(provider_payload.get("model") or "").strip() or str(model_payload.get("id") or "").strip() or None
     raw_tools = provider_payload.get("tools", context.get("tools")) or []
     if not isinstance(raw_tools, list):
         raise ValueError("context.tools must be an array")
-    prompt = context.get("prompt")
-    if prompt is None:
-        prompt = provider_payload.get("prompt")
+    prompt = context.get("prompt") if context.get("prompt") is not None else provider_payload.get("prompt")
     if prompt is not None:
         return InferenceRequest(prompt=str(prompt), model=model, tools=tuple(raw_tools), request_id=request_id)
     raw_messages = provider_payload.get("messages", context.get("messages")) or []
     if not isinstance(raw_messages, list):
         raise ValueError("context.messages must be an array")
     messages = list(raw_messages)
-    system_prompt = str(context.get("system_prompt") or "")
-    if system_prompt and not provider_payload.get("messages"):
+    if (system_prompt := str(context.get("system_prompt") or "")) and not provider_payload.get("messages"):
         messages.insert(0, {"role": "system", "content": system_prompt})
-    return InferenceRequest(
-        messages=tuple(messages), model=model, tools=tuple(raw_tools), request_id=request_id
-    )
+    return InferenceRequest(messages=tuple(messages), model=model, tools=tuple(raw_tools), request_id=request_id)
 
 
 def _is_request_not_active_error(error: Exception) -> bool:
-    return (
-        getattr(getattr(error, "response", None), "status_code", None) == 409
-        or type(error).__name__ == "VLLMRequestNotActiveError"
-    )
+    return getattr(getattr(error, "response", None), "status_code", None) == 409 or type(error).__name__ == "VLLMRequestNotActiveError"
 
 
 def _payload_request_id(payload: Mapping[str, Any]) -> str:
-    request_id = str(payload.get("request_id") or "").strip()
-    if not request_id:
+    if not (request_id := str(payload.get("request_id") or "").strip()):
         raise ValueError("request_id must not be empty")
     return request_id
 
@@ -1463,8 +1455,7 @@ def _metadata_array(value: Any) -> tuple[Any, ...]:
 def _unique_metadata(values: tuple[Any, ...]) -> tuple[Any, ...]:
     if len(values) <= 1:
         return values
-    unique: list[Any] = []
-    seen: set[bytes | str] = set()
+    unique, seen = [], set()
     for value in values:
         try:
             key: bytes | str = json_dumps_bytes(value, sort_keys=True)
@@ -1477,33 +1468,25 @@ def _unique_metadata(values: tuple[Any, ...]) -> tuple[Any, ...]:
 
 
 def _merge_draft_metadata(primary: DraftRequest, duplicate: DraftRequest) -> DraftRequest:
-    sources = tuple(
-        sorted(
-            {
-                str(s)
-                for s in (*_metadata_array(primary.metadata.get("sources")), *_metadata_array(duplicate.metadata.get("sources")))
-                if str(s)
-            }
-        )
-    )
+    sources = tuple(sorted({
+        str(s)
+        for s in (*_metadata_array(primary.metadata.get("sources")), *_metadata_array(duplicate.metadata.get("sources")))
+        if str(s)
+    }))
     metadata: dict[str, Any] = {
         **dict(primary.metadata),
         "sources": sources,
         "source_count": len(sources),
         "candidate_ids": _unique_metadata(
             tuple(v for v in (primary.metadata.get("candidate_id"), duplicate.metadata.get("candidate_id")) if v is not None)
-            + _metadata_array(primary.metadata.get("candidate_ids"))
-            + _metadata_array(duplicate.metadata.get("candidate_ids"))
+            + _metadata_array(primary.metadata.get("candidate_ids")) + _metadata_array(duplicate.metadata.get("candidate_ids"))
         ),
     }
-    if provenance := _unique_metadata(
-        _metadata_array(primary.metadata.get("provenance")) + _metadata_array(duplicate.metadata.get("provenance"))
-    ):
+    if provenance := _unique_metadata(_metadata_array(primary.metadata.get("provenance")) + _metadata_array(duplicate.metadata.get("provenance"))):
         metadata["provenance"] = provenance
     if action_ids := _unique_metadata(
         tuple(v for v in (primary.metadata.get("action_identity"), duplicate.metadata.get("action_identity")) if v is not None)
-        + _metadata_array(primary.metadata.get("action_identities"))
-        + _metadata_array(duplicate.metadata.get("action_identities"))
+        + _metadata_array(primary.metadata.get("action_identities")) + _metadata_array(duplicate.metadata.get("action_identities"))
     ):
         metadata["action_identities"] = action_ids
     if isinstance(fork := duplicate.metadata.get("fork") or primary.metadata.get("fork"), Mapping):

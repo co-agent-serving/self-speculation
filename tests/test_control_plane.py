@@ -258,6 +258,23 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         await plane.clear("prewarm")
         self.assertIn("prewarm", fb.cleared)
 
+        # In-flight fork with 0 decoded calls aborts immediately once Actor crosses </think><tool_call>.
+        def on_chunk(idx: int, _req: InferenceRequest) -> None:
+            if idx == 1:
+                plane_late.append_actor_generated_token_ids("late", tokenize("</think>\n<tool_call>"))
+
+        late_engine = FakeEngine(
+            [StreamChunk(text="<function=read", token_ids=(1,)), StreamChunk(text="><parameter=", token_ids=(2,))],
+            on_chunk=on_chunk,
+        )
+        plane_late, _ = self._plane(late_engine, token_decoder=lambda _ids: "<think>\n")
+        plane_late.register_actor_context("late", {"model": "Qwen/Qwen4-35B", "messages": [{"role": "user", "content": "hi"}]})
+        plane_late.register_actor_token_ids("late", [1, 2, 3])
+        plane_late.append_actor_generated_token_ids("late", tokenize("thinking"))
+        with self.assertRaisesRegex(ControlRequestClosedError, "superseded by actor tool call"):
+            await plane_late.fork({"request_id": "late", "snapshot": {"generated_text": "thinking"}, "options": {"actor_profile": "qwen4_xml"}})
+        self.assertTrue(late_engine.closed)
+
     async def test_cache_miss_409_fallback_and_prior_self_drafts(self) -> None:
         miss_engine = FakeEngine([
             StreamChunk(text='read","arguments":{}}\n</tool_call>', token_ids=(1,), finish_reason="stop", usage={"cache_read_tokens": 0})
