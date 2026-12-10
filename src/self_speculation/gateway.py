@@ -493,6 +493,7 @@ def create_gateway_app(
             and req_id is None and is_streaming_chat and control_plane.fork_runner is not None
         ):
             try:
+                await control_plane.wait_for_actor_prefix(parsed_body, timeout_s=config.prewarm_wait_s)
                 kv_plan = await asyncio.to_thread(
                     control_plane.plan_kv_shared_chat_request,
                     parsed_body,

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import gzip
 import json
 import unittest
+from typing import Any
 
 import httpx
 from fastapi.testclient import TestClient
@@ -184,6 +186,53 @@ class GatewayTest(unittest.TestCase):
             self.assertEqual(resp.json()["status"], "cleared")
             bad = client.post("/self-speculation/clear", content=b"not-gzip", headers=headers)
             self.assertEqual(bad.status_code, 400)
+
+    def test_concurrent_drafter_coalesces_on_actor_prefill(self) -> None:
+        async def _run() -> None:
+            app, cp, _events = self._make_gateway(lambda _req: httpx.Response(200, json={"ok": True}))
+            del app
+            tools = [{"type": "function", "function": {"name": "read", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}}]
+            messages = [{"role": "user", "content": "coalesce"}]
+            actor_body = {
+                "model": "Qwen/Qwen3.5-35B-A3B",
+                "request_id": "req-coalesce",
+                "stream": True,
+                "messages": messages,
+                "tools": tools,
+                "chat_template_kwargs": {"enable_thinking": True},
+            }
+            drafter_body = {
+                "model": "Qwen/Qwen3.5-35B-A3B",
+                "stream": True,
+                "messages": messages,
+                "tools": tools,
+                "tool_choice": "required",
+                "chat_template_kwargs": {"enable_thinking": False},
+            }
+            cp.register_actor_context("req-coalesce", actor_body, wait_for_prefill=True)
+            wait_task = asyncio.create_task(cp.wait_for_actor_prefix(drafter_body, timeout_s=1.0))
+            await asyncio.sleep(0.01)
+            self.assertFalse(wait_task.done())
+            cp.register_actor_token_ids("req-coalesce", [10, 20, 30], prompt_text="<|im_start|>assistant\n<think>\n")
+            await wait_task
+            render_calls = 0
+
+            def fail_render(*_args: Any) -> str:
+                nonlocal render_calls
+                render_calls += 1
+                return "unexpected"
+
+            plan = cp.plan_kv_shared_chat_request(
+                drafter_body,
+                render_prompt=fail_render,
+                encode_tokens=lambda text: [ord(ch) for ch in text[:4]],
+            )
+            self.assertIsNotNone(plan)
+            self.assertEqual(plan["cache_mode"], "exact_ids")
+            self.assertEqual(render_calls, 0)
+            self.assertEqual(plan["completion_body"]["prompt"][:3], [10, 20, 30])
+
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":

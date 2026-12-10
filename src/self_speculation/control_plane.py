@@ -1101,6 +1101,7 @@ class SelfSpeculationControlPlane:
         self._max_self_drafts = max_self_drafts
         self._actor_thinking_kwargs: dict[str, dict[str, Any]] = {}
         self._actor_req_prefix_sig: dict[str, tuple[str, bytes]] = {}
+        self._actor_sig_prefill: dict[tuple[str, bytes], asyncio.Event] = {}
         self._actor_prompt_id_cache: dict[tuple[str, bytes], tuple[list[int], str]] = {}
         self._drafter_prefix_id_cache: dict[tuple[str, bytes, bytes], tuple[list[int], str]] = {}
         self._drafter_text_prefix_ring: dict[tuple[str, bytes], list[tuple[str, list[int]]]] = {}
@@ -1125,8 +1126,12 @@ class SelfSpeculationControlPlane:
                 self._actor_thinking_kwargs[model] = _extract_template_kwargs(provider_payload)
                 if (sig := _chat_prefix_signature(provider_payload)) is not None:
                     self._actor_req_prefix_sig[n] = sig
+                    if wait_for_prefill and sig not in self._actor_prompt_id_cache:
+                        self._actor_sig_prefill.setdefault(sig, asyncio.Event())
                     while len(self._actor_req_prefix_sig) > MAX_CACHED_ACTOR_PROMPTS * 4:
-                        del self._actor_req_prefix_sig[next(iter(self._actor_req_prefix_sig))]
+                        evicted_sig = self._actor_req_prefix_sig.pop(next(iter(self._actor_req_prefix_sig)))
+                        if (ev := self._actor_sig_prefill.pop(evicted_sig, None)) is not None:
+                            ev.set()
         return ok
 
     def register_actor_token_ids(
@@ -1146,7 +1151,24 @@ class SelfSpeculationControlPlane:
             if text and ids and (actor_kw := self._actor_thinking_kwargs.get(sig[0])) is not None:
                 with self._drafter_render_lock:
                     self._remember_rendered_prefix((sig[0], json_dumps_bytes(actor_kw, sort_keys=True)), text, ids)
+            if (ev := self._actor_sig_prefill.pop(sig, None)) is not None:
+                ev.set()
         return ok
+
+    async def wait_for_actor_prefix(self, payload: Mapping[str, Any], *, timeout_s: float) -> None:
+        """Coalesce concurrent no-thinking drafters onto an in-flight Actor prefill with the same prompt prefix."""
+        if timeout_s <= 0 or self.fork_runner is None or payload.get("request_id") or not _is_thinking_disabled(payload):
+            return
+        sig = _chat_prefix_signature(payload)
+        if sig is None or sig in self._actor_prompt_id_cache:
+            return
+        ev = self._actor_sig_prefill.get(sig)
+        if ev is None or ev.is_set():
+            return
+        try:
+            await asyncio.wait_for(ev.wait(), timeout=timeout_s)
+        except asyncio.TimeoutError:
+            pass
 
     def _encode_rendered_incremental(
         self,
@@ -1315,6 +1337,9 @@ class SelfSpeculationControlPlane:
     def mark_actor_prefill_ready(self, request_id: str) -> None:
         if self.fork_runner is not None and (normalized := str(request_id or "").strip()):
             self.fork_runner.mark_actor_prefill_ready(normalized)
+            if (sig := self._actor_req_prefix_sig.get(normalized)) is not None:
+                if (ev := self._actor_sig_prefill.pop(sig, None)) is not None:
+                    ev.set()
 
     async def _commit_bundle(
         self,
@@ -1487,6 +1512,9 @@ class SelfSpeculationControlPlane:
             await asyncio.gather(*pending_feedback, return_exceptions=True)
         if self.fork_runner is not None:
             self.fork_runner.evict_cached_base(request_id)
+        if (sig := self._actor_req_prefix_sig.pop(request_id, None)) is not None:
+            if (ev := self._actor_sig_prefill.pop(sig, None)) is not None:
+                ev.set()
         if state is not None:
             async with state.lock:
                 return await self.feedback.clear(request_id)
