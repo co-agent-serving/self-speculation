@@ -34,6 +34,7 @@ from .control_plane import (
     SelfSpeculationControlPlane,
     SnapshotForkRunner,
     _coerce_tool_call_arguments,
+    _trailing_exited_tool_calls,
     install_self_speculation_routes,
 )
 from .drafts import DraftFeedback
@@ -45,7 +46,7 @@ DEFAULT_UPSTREAM_URL = "http://127.0.0.1:8000"
 DEFAULT_GATEWAY_HOST = "127.0.0.1"
 DEFAULT_GATEWAY_PORT = 8010
 DEFAULT_MAX_CONTEXT_TOKENS = 65536
-DEFAULT_MAX_DRAFT_TOKENS = 64
+DEFAULT_MAX_DRAFT_TOKENS = 256
 DEFAULT_MAX_CANDIDATES = 64
 DEFAULT_PREWARM_WAIT_S = 1.5
 DEFAULT_CONNECT_TIMEOUT_S = 10.0
@@ -527,6 +528,13 @@ def create_gateway_app(
                     decoder = parser_registry.decoder(kv_plan["decoder_name"], initial_text=kv_plan["decoder_prefix"])
                     first_at: float | None = None
                     emitted_calls, sent_role, last_usage, raw_text_parts, buf = 0, False, None, [], b""
+                    trailing_after_call = ""
+                    boundary, close_text, inner_prefix = (
+                        kv_plan.get("boundary") or "",
+                        kv_plan.get("close_text") or "",
+                        kv_plan.get("inner_prefix") or "",
+                    )
+                    early_stop = False
                     try:
                         async for chunk in comp_resp.aiter_raw():
                             if first_at is None:
@@ -559,7 +567,18 @@ def create_gateway_app(
                                         )
                                         for frame in frames:
                                             yield frame
-                        if tail := decoder.finish():
+                                        last_raw = newly[-1].raw or ""
+                                        dec_buf = getattr(decoder, "buffer", "")
+                                        end_pos = dec_buf.rfind(last_raw) if (last_raw and dec_buf) else -1
+                                        trailing_after_call = dec_buf[end_pos + len(last_raw) :] if end_pos >= 0 else ""
+                                    elif emitted_calls > 0:
+                                        trailing_after_call += txt
+                                        if _trailing_exited_tool_calls(trailing_after_call, boundary, close_text, inner_prefix):
+                                            early_stop = True
+                                            break
+                            if early_stop:
+                                break
+                        if not early_stop and (tail := decoder.finish()):
                             frames, emitted_calls, sent_role = _emit_tool_call_sse_frames(
                                 tail, tools=kv_plan["tools"], format_name=kv_plan["format_name"],
                                 chat_id=chat_id, created=created, model_name=plan_model,

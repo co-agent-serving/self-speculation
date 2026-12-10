@@ -348,9 +348,27 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plan_d0["cache_mode"], "exact_ids")
         self.assertEqual(plan_d0["completion_body"]["max_tokens"], 128)
         self.assertEqual(plan_d0["completion_body"]["prompt"][:3], [10, 20, 30])
-        self.assertEqual(plan_d0["completion_body"]["stop"], ["</tool_call>"])
-        self.assertTrue(plan_d0["completion_body"]["include_stop_str_in_output"])
+        self.assertNotIn("stop", plan_d0["completion_body"])
+        self.assertEqual(plan_d0["close_text"], "</tool_call>")
         self.assertTrue(plan_d0["decoder_prefix"].startswith("<tool_call>"))
+        plan_single = plane.plan_kv_shared_chat_request(
+            {
+                "model": "Qwen/Qwen4-35B-A3B-FP8",
+                "messages": msgs,
+                "tools": tools,
+                "stream": True,
+                "tool_choice": "required",
+                "parallel_tool_calls": False,
+                "chat_template_kwargs": {"enable_thinking": False},
+                "temperature": 0.0,
+                "max_completion_tokens": 128,
+            },
+            render_prompt=lambda m, t, kw: "RENDERED<think>\n",
+            encode_tokens=lambda s: [ord(c) for c in s[:4]],
+        )
+        self.assertIsNotNone(plan_single)
+        self.assertEqual(plan_single["completion_body"]["stop"], ["</tool_call>"])
+        self.assertTrue(plan_single["completion_body"]["include_stop_str_in_output"])
 
         # d=1 continuation renders once with Actor's thinking kwargs, caches token IDs, and reuses them on repeat calls.
         captured_kw: dict[str, object] = {}

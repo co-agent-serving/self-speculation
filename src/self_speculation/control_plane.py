@@ -1340,15 +1340,22 @@ class SelfSpeculationControlPlane:
         for key in ("temperature", "top_p", "seed", "stop"):
             if payload.get(key) is not None:
                 completion_body[key] = payload[key]
-        if force_call and "stop" not in completion_body:
-            close_text = resolution.profile.close_text or tool_call_syntax(format_name).close
-            if close_text:
-                completion_body["stop"] = [close_text]
-                completion_body["include_stop_str_in_output"] = True
+        close_text = resolution.profile.close_text or tool_call_syntax(format_name).close
+        if force_call and payload.get("parallel_tool_calls") is False and "stop" not in completion_body and close_text:
+            completion_body["stop"] = [close_text]
+            completion_body["include_stop_str_in_output"] = True
+        inner_prefix = (
+            cont.decoder_prefix[len(cont.boundary) :].lstrip()
+            if cont.boundary and cont.decoder_prefix.startswith(cont.boundary)
+            else ""
+        )
         return {
             "completion_body": completion_body,
             "decoder_name": resolution.profile.parser,
             "decoder_prefix": cont.decoder_prefix if force_call else "",
+            "boundary": cont.boundary,
+            "close_text": close_text or "",
+            "inner_prefix": inner_prefix,
             "format_name": format_name,
             "tools": tuple(tools),
             "model": model,
