@@ -549,6 +549,8 @@ def create_gateway_app(
                     first_at: float | None = None
                     emitted_calls, sent_role, last_usage, raw_text_parts, buf = 0, False, None, [], b""
                     trailing_after_call = ""
+                    forced_unmatched_tail = ""
+                    forced_prefix = bool(kv_plan.get("decoder_prefix"))
                     boundary, close_text, inner_prefix = (
                         kv_plan.get("boundary") or "",
                         kv_plan.get("close_text") or "",
@@ -591,9 +593,23 @@ def create_gateway_app(
                                         dec_buf = getattr(decoder, "buffer", "")
                                         end_pos = dec_buf.rfind(last_raw) if (last_raw and dec_buf) else -1
                                         trailing_after_call = dec_buf[end_pos + len(last_raw) :] if end_pos >= 0 else ""
+                                        forced_unmatched_tail = ""
                                     elif emitted_calls > 0:
                                         trailing_after_call += txt
                                         if _trailing_exited_tool_calls(trailing_after_call, boundary, close_text, inner_prefix):
+                                            early_stop = True
+                                            break
+                                    elif forced_prefix and close_text:
+                                        if forced_unmatched_tail:
+                                            forced_unmatched_tail += txt
+                                        else:
+                                            dec_buf = getattr(decoder, "buffer", "")
+                                            close_pos = dec_buf.rfind(close_text) if dec_buf else -1
+                                            if close_pos >= 0:
+                                                forced_unmatched_tail = dec_buf[close_pos:]
+                                        if forced_unmatched_tail and _trailing_exited_tool_calls(
+                                            forced_unmatched_tail, boundary, close_text, inner_prefix
+                                        ):
                                             early_stop = True
                                             break
                             if early_stop:
