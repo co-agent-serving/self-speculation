@@ -350,28 +350,43 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plan_d0["completion_body"]["prompt"][:3], [10, 20, 30])
         self.assertTrue(plan_d0["decoder_prefix"].startswith("<tool_call>"))
 
-        # d=1 continuation renders with Actor's thinking kwargs to preserve prefix cache.
+        # d=1 continuation renders once with Actor's thinking kwargs, caches token IDs, and reuses them on repeat calls.
         captured_kw: dict[str, object] = {}
+        render_calls = 0
         def render_d1(m, t, kw):
+            nonlocal render_calls
+            render_calls += 1
             captured_kw.update(kw)
             return "PREFIX_D1<think>\n"
+        d1_payload = {
+            "model": "Qwen/Qwen4-35B-A3B-FP8",
+            "messages": [*msgs, {"role": "assistant", "content": "ok"}],
+            "tools": tools,
+            "stream": True,
+            "tool_choice": "auto",
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
         plan_d1 = plane.plan_kv_shared_chat_request(
-            {
-                "model": "Qwen/Qwen4-35B-A3B-FP8",
-                "messages": [*msgs, {"role": "assistant", "content": "ok"}],
-                "tools": tools,
-                "stream": True,
-                "tool_choice": "auto",
-                "chat_template_kwargs": {"enable_thinking": False},
-            },
+            d1_payload,
             render_prompt=render_d1,
-            encode_tokens=lambda s: [1],
+            encode_tokens=lambda s: [ord(c) for c in s[:4]],
         )
         self.assertIsNotNone(plan_d1)
         self.assertEqual(plan_d1["cache_mode"], "actor_template")
+        self.assertEqual(render_calls, 1)
         self.assertEqual(captured_kw.get("enable_thinking"), True)
         self.assertEqual(plan_d1["decoder_prefix"], "")
-        self.assertIn("</think>", plan_d1["completion_body"]["prompt"])
+        self.assertIsInstance(plan_d1["completion_body"]["prompt"], list)
+        # Repeat request with identical prefix (e.g. sibling temperature candidate) hits exact_ids without re-rendering.
+        plan_d1_repeat = plane.plan_kv_shared_chat_request(
+            {**d1_payload, "temperature": 0.4},
+            render_prompt=render_d1,
+            encode_tokens=lambda s: [ord(c) for c in s[:4]],
+        )
+        self.assertIsNotNone(plan_d1_repeat)
+        self.assertEqual(plan_d1_repeat["cache_mode"], "exact_ids")
+        self.assertEqual(render_calls, 1)
+        self.assertEqual(plan_d1_repeat["completion_body"]["prompt"], plan_d1["completion_body"]["prompt"])
 
         # Actor requests (with request_id) are never rewritten.
         self.assertIsNone(plane.plan_kv_shared_chat_request(

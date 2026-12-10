@@ -7,6 +7,7 @@ import hashlib
 import inspect
 import json
 import math
+import threading
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -50,6 +51,7 @@ from .protocols import (
 DEFAULT_FORK_MAX_TOKENS = 512
 MAX_PREWARM_WAIT_SECONDS = 4.0
 ACTOR_PROMPT_TAIL_TOKENS = 24
+ACTOR_PROMPT_TAIL_CHARS = 192
 MAX_TRAILING_TOKENS_AFTER_CALL = 3
 CANDIDATE_ID_HASH_LENGTH = 16
 MAX_CACHED_BOUNDARIES = 64
@@ -1097,6 +1099,8 @@ class SelfSpeculationControlPlane:
         self._actor_thinking_kwargs: dict[str, dict[str, Any]] = {}
         self._actor_req_prefix_sig: dict[str, tuple[str, bytes]] = {}
         self._actor_prompt_id_cache: dict[tuple[str, bytes], tuple[list[int], str]] = {}
+        self._drafter_prefix_id_cache: dict[tuple[str, bytes, bytes], tuple[list[int], str]] = {}
+        self._drafter_render_lock = threading.Lock()
 
     def _open_id(self, request_id: str) -> str | None:
         normalized = str(request_id or "").strip()
@@ -1169,6 +1173,30 @@ class SelfSpeculationControlPlane:
         force_call = tool_choice == "required"
         sig = _chat_prefix_signature(payload)
         cached = self._actor_prompt_id_cache.get(sig) if sig is not None else None
+        kw_key = json_dumps_bytes(actor_kw, sort_keys=True)
+        drafter_cache_key = (sig[0], sig[1], kw_key) if sig is not None else None
+        if cached is None and drafter_cache_key is not None:
+            cached = self._drafter_prefix_id_cache.get(drafter_cache_key)
+        if cached is None:
+            with self._drafter_render_lock:
+                if drafter_cache_key is not None:
+                    cached = self._drafter_prefix_id_cache.get(drafter_cache_key)
+                if cached is None:
+                    rendered = str(render_prompt(messages, tools, actor_kw))
+                    cont = self.fork_runner.continuation_planner.plan(
+                        rendered, StreamSnapshot(), tool_format=format_name, profile=resolution.profile
+                    )
+                    suffix_text = cont.forced_suffix if force_call else cont.forced_suffix[: len(cont.forced_suffix) - len(cont.decoder_prefix)]
+                    rendered_ids = [int(t) for t in encode_tokens(rendered)]
+                    suffix_ids = [int(t) for t in encode_tokens(suffix_text)]
+                    if drafter_cache_key is not None and rendered_ids:
+                        tail = rendered[-min(len(rendered), ACTOR_PROMPT_TAIL_CHARS) :]
+                        self._drafter_prefix_id_cache.pop(drafter_cache_key, None)
+                        self._drafter_prefix_id_cache[drafter_cache_key] = (rendered_ids, tail)
+                        while len(self._drafter_prefix_id_cache) > MAX_CACHED_ACTOR_PROMPTS:
+                            del self._drafter_prefix_id_cache[next(iter(self._drafter_prefix_id_cache))]
+                    prompt_field: Any = [*rendered_ids, *suffix_ids] if rendered_ids else rendered + suffix_text
+                    cache_mode = "actor_template"
         if cached is not None:
             prompt_ids, prompt_tail = cached
             if not prompt_tail and self.fork_runner.token_decoder is not None:
@@ -1179,16 +1207,8 @@ class SelfSpeculationControlPlane:
             )
             suffix_text = cont.forced_suffix if force_call else cont.forced_suffix[: len(cont.forced_suffix) - len(cont.decoder_prefix)]
             suffix_ids = [int(t) for t in encode_tokens(suffix_text)]
-            prompt_field: Any = [*prompt_ids, *suffix_ids]
+            prompt_field = [*prompt_ids, *suffix_ids]
             cache_mode = "exact_ids"
-        else:
-            rendered = str(render_prompt(messages, tools, actor_kw))
-            cont = self.fork_runner.continuation_planner.plan(
-                rendered, StreamSnapshot(), tool_format=format_name, profile=resolution.profile
-            )
-            suffix_text = cont.forced_suffix if force_call else cont.forced_suffix[: len(cont.forced_suffix) - len(cont.decoder_prefix)]
-            prompt_field = rendered + suffix_text
-            cache_mode = "actor_template"
         completion_body: dict[str, Any] = {
             "model": model,
             "prompt": prompt_field,
@@ -1203,7 +1223,7 @@ class SelfSpeculationControlPlane:
             max_toks = payload.get("max_completion_tokens")
         if max_toks is not None:
             completion_body["max_tokens"] = max_toks
-        for key in ("temperature", "top_p", "seed"):
+        for key in ("temperature", "top_p", "seed", "stop"):
             if payload.get(key) is not None:
                 completion_body[key] = payload[key]
         return {
