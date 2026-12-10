@@ -1198,7 +1198,12 @@ class SelfSpeculationControlPlane:
         }
         if isinstance(prompt_field, str):
             completion_body["add_special_tokens"] = False
-        for key in ("max_tokens", "temperature", "top_p", "seed"):
+        max_toks = payload.get("max_tokens")
+        if max_toks is None:
+            max_toks = payload.get("max_completion_tokens")
+        if max_toks is not None:
+            completion_body["max_tokens"] = max_toks
+        for key in ("temperature", "top_p", "seed"):
             if payload.get(key) is not None:
                 completion_body[key] = payload[key]
         return {
