@@ -1102,6 +1102,7 @@ class SelfSpeculationControlPlane:
         self._actor_thinking_kwargs: dict[str, dict[str, Any]] = {}
         self._actor_req_prefix_sig: dict[str, tuple[str, bytes]] = {}
         self._actor_sig_prefill: dict[tuple[str, bytes], asyncio.Event] = {}
+        self._warmed_prefix_sigs: dict[tuple[str, bytes], None] = {}
         self._actor_prompt_id_cache: dict[tuple[str, bytes], tuple[list[int], str]] = {}
         self._drafter_prefix_id_cache: dict[tuple[str, bytes, bytes], tuple[list[int], str]] = {}
         self._drafter_text_prefix_ring: dict[tuple[str, bytes], list[tuple[str, list[int]]]] = {}
@@ -1155,20 +1156,43 @@ class SelfSpeculationControlPlane:
                 ev.set()
         return ok
 
-    async def wait_for_actor_prefix(self, payload: Mapping[str, Any], *, timeout_s: float) -> None:
-        """Coalesce concurrent no-thinking drafters onto an in-flight Actor prefill with the same prompt prefix."""
+    def _mark_prefix_warm(self, sig: tuple[str, bytes]) -> None:
+        self._warmed_prefix_sigs.pop(sig, None)
+        self._warmed_prefix_sigs[sig] = None
+        while len(self._warmed_prefix_sigs) > MAX_CACHED_ACTOR_PROMPTS:
+            del self._warmed_prefix_sigs[next(iter(self._warmed_prefix_sigs))]
+
+    async def acquire_prefix_prefill(self, payload: Mapping[str, Any], *, timeout_s: float) -> Any:
+        """Coalesce concurrent no-thinking drafters onto a single in-flight Actor or leader-Drafter prefill."""
+        noop = lambda _warmed=False: None
         if timeout_s <= 0 or self.fork_runner is None or payload.get("request_id") or not _is_thinking_disabled(payload):
-            return
+            return noop
         sig = _chat_prefix_signature(payload)
-        if sig is None or sig in self._actor_prompt_id_cache:
-            return
+        if sig is None or sig in self._actor_prompt_id_cache or sig in self._warmed_prefix_sigs:
+            return noop
         ev = self._actor_sig_prefill.get(sig)
-        if ev is None or ev.is_set():
-            return
-        try:
-            await asyncio.wait_for(ev.wait(), timeout=timeout_s)
-        except asyncio.TimeoutError:
-            pass
+        if ev is not None and not ev.is_set():
+            try:
+                await asyncio.wait_for(ev.wait(), timeout=timeout_s)
+            except asyncio.TimeoutError:
+                pass
+            return noop
+        leader = asyncio.Event()
+        self._actor_sig_prefill[sig] = leader
+        released = False
+
+        def release(warmed: bool = False) -> None:
+            nonlocal released
+            if released:
+                return
+            released = True
+            if warmed:
+                self._mark_prefix_warm(sig)
+            if self._actor_sig_prefill.get(sig) is leader:
+                del self._actor_sig_prefill[sig]
+            leader.set()
+
+        return release
 
     def _encode_rendered_incremental(
         self,

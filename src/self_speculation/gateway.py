@@ -488,12 +488,13 @@ def create_gateway_app(
         t_start = time.perf_counter()
 
         kv_plan: dict[str, Any] | None = None
+        release_prefill = lambda _warmed=False: None
         if (
             config.enable_kv_shared_drafter and is_chat and parsed_body is not None
             and req_id is None and is_streaming_chat and control_plane.fork_runner is not None
         ):
             try:
-                await control_plane.wait_for_actor_prefix(parsed_body, timeout_s=config.prewarm_wait_s)
+                release_prefill = await control_plane.acquire_prefix_prefill(parsed_body, timeout_s=config.prewarm_wait_s)
                 kv_plan = await asyncio.to_thread(
                     control_plane.plan_kv_shared_chat_request,
                     parsed_body,
@@ -502,6 +503,8 @@ def create_gateway_app(
                 )
             except Exception:
                 kv_plan = None
+            if kv_plan is None:
+                release_prefill(False)
 
         if kv_plan is not None and control_plane.fork_runner is not None:
             comp_req = client.build_request(
@@ -509,7 +512,11 @@ def create_gateway_app(
                 headers={**headers, "content-type": "application/json"},
                 content=json_dumps_bytes(kv_plan["completion_body"]),
             )
-            comp_resp = await client.send(comp_req, stream=True)
+            try:
+                comp_resp = await client.send(comp_req, stream=True)
+            except Exception:
+                release_prefill(False)
+                raise
             if comp_resp.status_code == 200:
                 comp_headers = {k: v for k, v in comp_resp.headers.items() if k.lower() not in HOP_BY_HOP_RESPONSE_HEADERS}
                 parser_registry = control_plane.fork_runner.parser_registry
@@ -524,6 +531,7 @@ def create_gateway_app(
                         async for chunk in comp_resp.aiter_raw():
                             if first_at is None:
                                 first_at = time.perf_counter()
+                                release_prefill(True)
                             buf += chunk
                             while (nl := buf.find(b"\n")) >= 0:
                                 line, buf = buf[:nl].strip(), buf[nl + 1 :]
@@ -566,6 +574,7 @@ def create_gateway_app(
                             yield _sse_frame(chat_id, created, plan_model, [], usage=last_usage)
                         yield b"data: [DONE]\n\n"
                     finally:
+                        release_prefill(first_at is not None)
                         await comp_resp.aclose()
                         now = time.perf_counter()
                         emit({
@@ -575,6 +584,7 @@ def create_gateway_app(
                         })
 
                 return StreamingResponse(kv_chat_stream(), status_code=200, headers=comp_headers, media_type="text/event-stream")
+            release_prefill(False)
             await comp_resp.aclose()
 
         if is_chat and req_id is not None and parsed_actor_body is not None:

@@ -210,11 +210,12 @@ class GatewayTest(unittest.TestCase):
                 "chat_template_kwargs": {"enable_thinking": False},
             }
             cp.register_actor_context("req-coalesce", actor_body, wait_for_prefill=True)
-            wait_task = asyncio.create_task(cp.wait_for_actor_prefix(drafter_body, timeout_s=1.0))
+            wait_task = asyncio.create_task(cp.acquire_prefix_prefill(drafter_body, timeout_s=1.0))
             await asyncio.sleep(0.01)
             self.assertFalse(wait_task.done())
             cp.register_actor_token_ids("req-coalesce", [10, 20, 30], prompt_text="<|im_start|>assistant\n<think>\n")
-            await wait_task
+            release = await wait_task
+            release(False)
             render_calls = 0
 
             def fail_render(*_args: Any) -> str:
@@ -231,6 +232,17 @@ class GatewayTest(unittest.TestCase):
             self.assertEqual(plan["cache_mode"], "exact_ids")
             self.assertEqual(render_calls, 0)
             self.assertEqual(plan["completion_body"]["prompt"][:3], [10, 20, 30])
+
+            # Concurrent Drafters arriving before Actor coalesce behind the first Drafter's prefill.
+            drafter_pre = {**drafter_body, "messages": [{"role": "user", "content": "drafter-first"}]}
+            leader_release = await cp.acquire_prefix_prefill(drafter_pre, timeout_s=1.0)
+            follower_task = asyncio.create_task(cp.acquire_prefix_prefill(drafter_pre, timeout_s=1.0))
+            await asyncio.sleep(0.01)
+            self.assertFalse(follower_task.done())
+            leader_release(True)
+            (await follower_task)(False)
+            # Subsequent Drafter on the warmed prefix returns immediately without waiting.
+            (await cp.acquire_prefix_prefill(drafter_pre, timeout_s=1.0))(False)
 
         asyncio.run(_run())
 
