@@ -1177,12 +1177,24 @@ class SelfSpeculationControlPlane:
         while len(self._warmed_prefix_sigs) > MAX_CACHED_ACTOR_PROMPTS:
             del self._warmed_prefix_sigs[next(iter(self._warmed_prefix_sigs))]
 
-    async def acquire_prefix_prefill(self, payload: Mapping[str, Any], *, timeout_s: float) -> Any:
+    def prefix_signature(self, payload: Mapping[str, Any]) -> tuple[str, bytes] | None:
+        return _chat_prefix_signature(payload)
+
+    def has_cached_prefix(self, sig: tuple[str, bytes] | None) -> bool:
+        return sig is not None and sig in self._actor_prompt_id_cache
+
+    async def acquire_prefix_prefill(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        timeout_s: float,
+        prefix_sig: tuple[str, bytes] | None = None,
+    ) -> Any:
         """Coalesce concurrent no-thinking drafters onto a single in-flight Actor or leader-Drafter prefill."""
         noop = lambda _warmed=False: None
         if timeout_s <= 0 or self.fork_runner is None or payload.get("request_id") or not _is_thinking_disabled(payload):
             return noop
-        sig = _chat_prefix_signature(payload)
+        sig = prefix_sig if prefix_sig is not None else _chat_prefix_signature(payload)
         if sig is None or sig in self._actor_prompt_id_cache or sig in self._warmed_prefix_sigs:
             return noop
         ev = self._actor_sig_prefill.get(sig)
@@ -1274,6 +1286,7 @@ class SelfSpeculationControlPlane:
         *,
         render_prompt: Any,
         encode_tokens: Any,
+        prefix_sig: tuple[str, bytes] | None = None,
     ) -> dict[str, Any] | None:
         """Rewrite a no-thinking drafter chat request to share the active Actor's KV prefix cache."""
         if self.fork_runner is None or payload.get("request_id") or not payload.get("stream"):
@@ -1300,10 +1313,22 @@ class SelfSpeculationControlPlane:
         if resolution is None:
             return None
         force_call = tool_choice == "required"
-        sig = _chat_prefix_signature(payload)
+        sig = prefix_sig if prefix_sig is not None else _chat_prefix_signature(payload)
         cached = self._actor_prompt_id_cache.get(sig) if sig is not None else None
         kw_key = json_dumps_bytes(actor_kw, sort_keys=True)
         drafter_cache_key = (sig[0], sig[1], kw_key) if sig is not None else None
+        token_cache = self.fork_runner._token_seq_cache
+
+        def _cached_suffix_ids(text: str) -> list[int]:
+            if not text:
+                return []
+            hit = token_cache.get(text)
+            if hit is None:
+                hit = tuple(int(t) for t in encode_tokens(text))
+                if len(token_cache) < MAX_CACHED_TOKEN_SEQUENCES:
+                    token_cache[text] = hit
+            return list(hit)
+
         if cached is None and drafter_cache_key is not None:
             cached = self._drafter_prefix_id_cache.get(drafter_cache_key)
         if cached is None:
@@ -1317,7 +1342,7 @@ class SelfSpeculationControlPlane:
                     )
                     suffix_text = cont.forced_suffix if force_call else cont.forced_suffix[: len(cont.forced_suffix) - len(cont.decoder_prefix)]
                     rendered_ids = self._encode_rendered_incremental((model, kw_key), rendered, encode_tokens)
-                    suffix_ids = [int(t) for t in encode_tokens(suffix_text)]
+                    suffix_ids = _cached_suffix_ids(suffix_text)
                     if drafter_cache_key is not None and rendered_ids:
                         tail = rendered[-min(len(rendered), ACTOR_PROMPT_TAIL_CHARS) :]
                         self._drafter_prefix_id_cache.pop(drafter_cache_key, None)
@@ -1335,7 +1360,7 @@ class SelfSpeculationControlPlane:
                 prompt_tail, StreamSnapshot(), tool_format=format_name, profile=resolution.profile
             )
             suffix_text = cont.forced_suffix if force_call else cont.forced_suffix[: len(cont.forced_suffix) - len(cont.decoder_prefix)]
-            suffix_ids = [int(t) for t in encode_tokens(suffix_text)]
+            suffix_ids = _cached_suffix_ids(suffix_text)
             prompt_field = [*prompt_ids, *suffix_ids]
             cache_mode = "exact_ids"
         completion_body: dict[str, Any] = {

@@ -505,13 +505,23 @@ def create_gateway_app(
             and req_id is None and is_streaming_chat and control_plane.fork_runner is not None
         ):
             try:
-                release_prefill = await control_plane.acquire_prefix_prefill(parsed_body, timeout_s=config.prewarm_wait_s)
-                kv_plan = await asyncio.to_thread(
-                    control_plane.plan_kv_shared_chat_request,
-                    parsed_body,
-                    render_prompt=lambda m, t, kw: _apply_chat_template(tokenizer, m, t, tokenize=False, kwargs=dict(kw)),
-                    encode_tokens=encode_draft,
+                prefix_sig = control_plane.prefix_signature(parsed_body)
+                release_prefill = await control_plane.acquire_prefix_prefill(
+                    parsed_body, timeout_s=config.prewarm_wait_s, prefix_sig=prefix_sig
                 )
+                render = lambda m, t, kw: _apply_chat_template(tokenizer, m, t, tokenize=False, kwargs=dict(kw))
+                if control_plane.has_cached_prefix(prefix_sig):
+                    kv_plan = control_plane.plan_kv_shared_chat_request(
+                        parsed_body, render_prompt=render, encode_tokens=encode_draft, prefix_sig=prefix_sig
+                    )
+                else:
+                    kv_plan = await asyncio.to_thread(
+                        control_plane.plan_kv_shared_chat_request,
+                        parsed_body,
+                        render_prompt=render,
+                        encode_tokens=encode_draft,
+                        prefix_sig=prefix_sig,
+                    )
             except Exception:
                 kv_plan = None
             if kv_plan is None:
