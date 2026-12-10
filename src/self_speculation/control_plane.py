@@ -55,6 +55,8 @@ CANDIDATE_ID_HASH_LENGTH = 16
 MAX_CACHED_BOUNDARIES = 64
 MAX_CACHED_TOKEN_SEQUENCES = 256
 DEFAULT_MAX_GENERATED_TOKENS = 131072
+FORK_SUPERSESSION_LAG_TOKENS = 8
+MAX_CACHED_ACTOR_PROMPTS = 32
 
 
 class ControlRequestClosedError(RuntimeError):
@@ -761,10 +763,11 @@ class SnapshotForkRunner:
                                 superseded = True
                             else:
                                 actor_tc_tail = live_gen_ids[actor_boundary_pos + len(boundary_ids) :]
+                                common = min(len(actor_tc_tail), len(fork_tc_ids))
                                 superseded = (
                                     (bool(call_close_ids) and _find_subsequence(actor_tc_tail, call_close_ids) >= 0)
-                                    or (len(actor_tc_tail) > 0 and len(fork_tc_ids) <= len(actor_tc_tail))
-                                    or (len(actor_tc_tail) > 0 and fork_tc_ids[: len(actor_tc_tail)] != actor_tc_tail)
+                                    or (common > 0 and fork_tc_ids[:common] != actor_tc_tail[:common])
+                                    or (len(actor_tc_tail) > len(fork_tc_ids) + FORK_SUPERSESSION_LAG_TOKENS)
                                 )
                             if superseded:
                                 if decoded:
@@ -1091,6 +1094,9 @@ class SelfSpeculationControlPlane:
         self._closed_requests: dict[str, None] = {}
         self._max_closed_requests = max_closed_requests
         self._max_self_drafts = max_self_drafts
+        self._actor_thinking_kwargs: dict[str, dict[str, Any]] = {}
+        self._actor_req_prefix_sig: dict[str, tuple[str, bytes]] = {}
+        self._actor_prompt_id_cache: dict[tuple[str, bytes], tuple[list[int], str]] = {}
 
     def _open_id(self, request_id: str) -> str | None:
         normalized = str(request_id or "").strip()
@@ -1101,18 +1107,109 @@ class SelfSpeculationControlPlane:
     def register_actor_context(
         self, request_id: str, provider_payload: Mapping[str, Any], *, wait_for_prefill: bool = False
     ) -> bool:
-        return bool(
-            (n := self._open_id(request_id))
-            and self.fork_runner.register_actor_context(n, provider_payload, wait_for_prefill=wait_for_prefill)
-        )
+        n = self._open_id(request_id)
+        if not n:
+            return False
+        ok = bool(self.fork_runner.register_actor_context(n, provider_payload, wait_for_prefill=wait_for_prefill))
+        if ok and isinstance(provider_payload, Mapping) and _is_thinking_enabled(provider_payload):
+            model = str(provider_payload.get("model") or "").strip()
+            if model:
+                self._actor_thinking_kwargs[model] = _extract_template_kwargs(provider_payload)
+                if (sig := _chat_prefix_signature(provider_payload)) is not None:
+                    self._actor_req_prefix_sig[n] = sig
+                    while len(self._actor_req_prefix_sig) > MAX_CACHED_ACTOR_PROMPTS * 4:
+                        del self._actor_req_prefix_sig[next(iter(self._actor_req_prefix_sig))]
+        return ok
 
     def register_actor_token_ids(
         self, request_id: str, prompt_token_ids: Sequence[int], *, prompt_text: str | None = None
     ) -> bool:
-        return bool(
-            (n := self._open_id(request_id))
-            and self.fork_runner.register_actor_token_ids(n, prompt_token_ids, prompt_text=prompt_text)
+        n = self._open_id(request_id)
+        if not n:
+            return False
+        ok = bool(self.fork_runner.register_actor_token_ids(n, prompt_token_ids, prompt_text=prompt_text))
+        if ok and (sig := self._actor_req_prefix_sig.get(n)) is not None:
+            self._actor_prompt_id_cache.pop(sig, None)
+            self._actor_prompt_id_cache[sig] = ([int(t) for t in prompt_token_ids], str(prompt_text or ""))
+            while len(self._actor_prompt_id_cache) > MAX_CACHED_ACTOR_PROMPTS:
+                del self._actor_prompt_id_cache[next(iter(self._actor_prompt_id_cache))]
+        return ok
+
+    def plan_kv_shared_chat_request(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        render_prompt: Any,
+        encode_tokens: Any,
+    ) -> dict[str, Any] | None:
+        """Rewrite a no-thinking drafter chat request to share the active Actor's KV prefix cache."""
+        if self.fork_runner is None or payload.get("request_id") or not payload.get("stream"):
+            return None
+        if not _is_thinking_disabled(payload):
+            return None
+        model = str(payload.get("model") or "").strip()
+        actor_kw = self._actor_thinking_kwargs.get(model)
+        messages = payload.get("messages")
+        tools = payload.get("tools")
+        if not model or actor_kw is None or not isinstance(messages, list) or not isinstance(tools, list) or not tools:
+            return None
+        tool_choice = payload.get("tool_choice")
+        if tool_choice not in (None, "auto", "required"):
+            return None
+        resolution, format_name = _resolve_protocol(
+            self.fork_runner.profile_registry,
+            profile="auto",
+            model_name=model,
+            format_name=None,
+            chat_template=None,
+            default_format=self.fork_runner.default_format,
         )
+        if resolution is None:
+            return None
+        force_call = tool_choice == "required"
+        sig = _chat_prefix_signature(payload)
+        cached = self._actor_prompt_id_cache.get(sig) if sig is not None else None
+        if cached is not None:
+            prompt_ids, prompt_tail = cached
+            if not prompt_tail and self.fork_runner.token_decoder is not None:
+                decoded_tail = self.fork_runner.token_decoder(prompt_ids[-ACTOR_PROMPT_TAIL_TOKENS:])
+                prompt_tail = str(decoded_tail or "") if not inspect.isawaitable(decoded_tail) else ""
+            cont = self.fork_runner.continuation_planner.plan(
+                prompt_tail, StreamSnapshot(), tool_format=format_name, profile=resolution.profile
+            )
+            suffix_text = cont.forced_suffix if force_call else cont.forced_suffix[: len(cont.forced_suffix) - len(cont.decoder_prefix)]
+            suffix_ids = [int(t) for t in encode_tokens(suffix_text)]
+            prompt_field: Any = [*prompt_ids, *suffix_ids]
+            cache_mode = "exact_ids"
+        else:
+            rendered = str(render_prompt(messages, tools, actor_kw))
+            cont = self.fork_runner.continuation_planner.plan(
+                rendered, StreamSnapshot(), tool_format=format_name, profile=resolution.profile
+            )
+            suffix_text = cont.forced_suffix if force_call else cont.forced_suffix[: len(cont.forced_suffix) - len(cont.decoder_prefix)]
+            prompt_field = rendered + suffix_text
+            cache_mode = "actor_template"
+        completion_body: dict[str, Any] = {
+            "model": model,
+            "prompt": prompt_field,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+            "skip_special_tokens": False,
+        }
+        if isinstance(prompt_field, str):
+            completion_body["add_special_tokens"] = False
+        for key in ("max_tokens", "temperature", "top_p", "seed"):
+            if payload.get(key) is not None:
+                completion_body[key] = payload[key]
+        return {
+            "completion_body": completion_body,
+            "decoder_name": resolution.profile.parser,
+            "decoder_prefix": cont.decoder_prefix if force_call else "",
+            "format_name": format_name,
+            "tools": tuple(tools),
+            "model": model,
+            "cache_mode": cache_mode,
+        }
 
     def append_actor_generated_token_ids(self, request_id: str, token_ids: Sequence[int]) -> bool:
         return bool((n := self._open_id(request_id)) and self.fork_runner.append_actor_generated_token_ids(n, token_ids))
@@ -1461,6 +1558,43 @@ def _actor_request(request_id: str, payload: Mapping[str, Any], context: Mapping
     if (system_prompt := str(context.get("system_prompt") or "")) and not provider_payload.get("messages"):
         messages.insert(0, {"role": "system", "content": system_prompt})
     return InferenceRequest(messages=tuple(messages), model=model, tools=tuple(raw_tools), request_id=request_id)
+
+
+def _extract_template_kwargs(payload: Mapping[str, Any]) -> dict[str, Any]:
+    kw = payload.get("chat_template_kwargs")
+    out = dict(kw) if isinstance(kw, Mapping) else {}
+    if payload.get("reasoning_effort") is not None and "reasoning_effort" not in out:
+        out["reasoning_effort"] = payload["reasoning_effort"]
+    return out
+
+
+def _is_thinking_disabled(payload: Mapping[str, Any]) -> bool:
+    kw = payload.get("chat_template_kwargs")
+    if isinstance(kw, Mapping) and kw.get("enable_thinking") is False:
+        return True
+    effort = str(payload.get("reasoning_effort") or "").strip().lower()
+    return effort in ("off", "none")
+
+
+def _is_thinking_enabled(payload: Mapping[str, Any]) -> bool:
+    kw = payload.get("chat_template_kwargs")
+    if isinstance(kw, Mapping) and kw.get("enable_thinking") is True:
+        return True
+    effort = str(payload.get("reasoning_effort") or "").strip().lower()
+    return effort in ("minimal", "low", "medium", "high", "xhigh")
+
+
+def _chat_prefix_signature(payload: Mapping[str, Any]) -> tuple[str, bytes] | None:
+    model = str(payload.get("model") or "").strip()
+    messages = payload.get("messages")
+    if not model or not isinstance(messages, list):
+        return None
+    tools = payload.get("tools") or []
+    try:
+        digest = hashlib.sha256(json_dumps_bytes({"m": messages, "t": tools}, sort_keys=True)).digest()
+    except (TypeError, ValueError):
+        return None
+    return (model, digest)
 
 
 def _is_request_not_active_error(error: Exception) -> bool:

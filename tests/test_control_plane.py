@@ -297,6 +297,95 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         lead_receipt = await plane_lead.fork({"request_id": "lead", "snapshot": {"generated_text": "thinking"}, "options": {"actor_profile": "qwen4_xml"}})
         self.assertTrue(lead_receipt.registered)
 
+        # In-flight fork whose prefix matches Actor at equal length (within lag budget) is NOT falsely aborted.
+        def on_equal_chunk(idx: int, _req: InferenceRequest) -> None:
+            if idx == 1:
+                plane_eq.append_actor_generated_token_ids("eq", tokenize("</think>\n<tool_call>\n<function=read"))
+
+        eq_engine = FakeEngine(
+            [
+                StreamChunk(text="<function=read", token_ids=tokenize("<function=read"), usage={"cache_read_tokens": 20}),
+                StreamChunk(text="><parameter=path>a</parameter></function></tool_call>", token_ids=tokenize("><parameter=path>a</parameter></function></tool_call>"), finish_reason="stop"),
+            ],
+            on_chunk=on_equal_chunk,
+        )
+        plane_eq, _ = self._plane(eq_engine, token_decoder=lambda _ids: "<think>\n")
+        plane_eq.register_actor_context("eq", {"model": "Qwen/Qwen4-35B", "messages": [{"role": "user", "content": "hi"}]})
+        plane_eq.register_actor_token_ids("eq", [1, 2, 3])
+        plane_eq.append_actor_generated_token_ids("eq", tokenize("thinking"))
+        eq_receipt = await plane_eq.fork({"request_id": "eq", "snapshot": {"generated_text": "thinking"}, "options": {"actor_profile": "qwen4_xml"}})
+        self.assertTrue(eq_receipt.registered)
+
+    async def test_plan_kv_shared_chat_request_reuses_actor_prefix(self) -> None:
+        engine = FakeEngine()
+        plane, _ = self._plane(engine, token_decoder=lambda _ids: "<|im_start|>assistant\n<think>\n")
+        tools = [{"type": "function", "function": {"name": "bash", "parameters": {"type": "object"}}}]
+        msgs = [{"role": "user", "content": "list files"}]
+        plane.register_actor_context("a1", {
+            "model": "Qwen/Qwen4-35B-A3B-FP8",
+            "messages": msgs,
+            "tools": tools,
+            "chat_template_kwargs": {"enable_thinking": True},
+        })
+        plane.register_actor_token_ids("a1", [10, 20, 30])
+
+        # Exact d=0 match reuses cached prompt_token_ids + forced close/tool_call suffix.
+        plan_d0 = plane.plan_kv_shared_chat_request(
+            {
+                "model": "Qwen/Qwen4-35B-A3B-FP8",
+                "messages": msgs,
+                "tools": tools,
+                "stream": True,
+                "tool_choice": "required",
+                "chat_template_kwargs": {"enable_thinking": False},
+                "temperature": 0.0,
+                "max_tokens": 128,
+            },
+            render_prompt=lambda m, t, kw: "RENDERED<think>\n",
+            encode_tokens=lambda s: [ord(c) for c in s[:4]],
+        )
+        self.assertIsNotNone(plan_d0)
+        self.assertEqual(plan_d0["cache_mode"], "exact_ids")
+        self.assertEqual(plan_d0["completion_body"]["prompt"][:3], [10, 20, 30])
+        self.assertTrue(plan_d0["decoder_prefix"].startswith("<tool_call>"))
+
+        # d=1 continuation renders with Actor's thinking kwargs to preserve prefix cache.
+        captured_kw: dict[str, object] = {}
+        def render_d1(m, t, kw):
+            captured_kw.update(kw)
+            return "PREFIX_D1<think>\n"
+        plan_d1 = plane.plan_kv_shared_chat_request(
+            {
+                "model": "Qwen/Qwen4-35B-A3B-FP8",
+                "messages": [*msgs, {"role": "assistant", "content": "ok"}],
+                "tools": tools,
+                "stream": True,
+                "tool_choice": "auto",
+                "chat_template_kwargs": {"enable_thinking": False},
+            },
+            render_prompt=render_d1,
+            encode_tokens=lambda s: [1],
+        )
+        self.assertIsNotNone(plan_d1)
+        self.assertEqual(plan_d1["cache_mode"], "actor_template")
+        self.assertEqual(captured_kw.get("enable_thinking"), True)
+        self.assertEqual(plan_d1["decoder_prefix"], "")
+        self.assertIn("</think>", plan_d1["completion_body"]["prompt"])
+
+        # Actor requests (with request_id) are never rewritten.
+        self.assertIsNone(plane.plan_kv_shared_chat_request(
+            {
+                "request_id": "actor-2",
+                "model": "Qwen/Qwen4-35B-A3B-FP8",
+                "messages": msgs,
+                "tools": tools,
+                "stream": True,
+                "chat_template_kwargs": {"enable_thinking": False},
+            },
+            render_prompt=render_d1,
+            encode_tokens=lambda s: [1],
+        ))
+
     async def test_cache_miss_409_fallback_and_prior_self_drafts(self) -> None:
         miss_engine = FakeEngine([
             StreamChunk(text='read","arguments":{}}\n</tool_call>', token_ids=(1,), finish_reason="stop", usage={"cache_read_tokens": 0})
