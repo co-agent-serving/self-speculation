@@ -1137,10 +1137,15 @@ class SelfSpeculationControlPlane:
             return False
         ok = bool(self.fork_runner.register_actor_token_ids(n, prompt_token_ids, prompt_text=prompt_text))
         if ok and (sig := self._actor_req_prefix_sig.get(n)) is not None:
+            ids = [int(t) for t in prompt_token_ids]
+            text = str(prompt_text or "")
             self._actor_prompt_id_cache.pop(sig, None)
-            self._actor_prompt_id_cache[sig] = ([int(t) for t in prompt_token_ids], str(prompt_text or ""))
+            self._actor_prompt_id_cache[sig] = (ids, text)
             while len(self._actor_prompt_id_cache) > MAX_CACHED_ACTOR_PROMPTS:
                 del self._actor_prompt_id_cache[next(iter(self._actor_prompt_id_cache))]
+            if text and ids and (actor_kw := self._actor_thinking_kwargs.get(sig[0])) is not None:
+                with self._drafter_render_lock:
+                    self._remember_rendered_prefix((sig[0], json_dumps_bytes(actor_kw, sort_keys=True)), text, ids)
         return ok
 
     def _encode_rendered_incremental(
