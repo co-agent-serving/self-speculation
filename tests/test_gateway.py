@@ -124,9 +124,10 @@ class GatewayTest(unittest.TestCase):
                 return httpx.Response(200, stream=_AsyncSSEStream(sse.encode("utf-8")), headers={"content-type": "text/event-stream"})
             return httpx.Response(404)
 
-        app, cp, events = self._make_gateway(handler)
+        app, cp, events = self._make_gateway(handler, auth_token="secret")
         tools = [{"type": "function", "function": {"name": "read", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}}]
         messages = [{"role": "user", "content": "inspect"}]
+        auth_headers = {"authorization": "Bearer secret"}
         with TestClient(app) as client:
             actor_body = {
                 "model": "Qwen/Qwen3.5-35B-A3B",
@@ -139,7 +140,7 @@ class GatewayTest(unittest.TestCase):
             resp = client.post(
                 "/v1/chat/completions",
                 content=gzip.compress(json.dumps(actor_body).encode("utf-8")),
-                headers={"content-type": "application/json", "content-encoding": "gzip"},
+                headers={**auth_headers, "content-type": "application/json", "content-encoding": "gzip"},
             )
             self.assertEqual(resp.status_code, 200)
             self.assertNotIn("prompt_token_ids", resp.text)
@@ -155,7 +156,7 @@ class GatewayTest(unittest.TestCase):
                 "tool_choice": "required",
                 "chat_template_kwargs": {"enable_thinking": False},
             }
-            dresp = client.post("/v1/chat/completions", json=drafter_body)
+            dresp = client.post("/v1/chat/completions", json=drafter_body, headers=auth_headers)
             self.assertEqual(dresp.status_code, 200)
             self.assertEqual(seen_upstream[1][0], "/v1/completions")
             self.assertIsInstance(seen_upstream[1][1]["prompt"], list)
