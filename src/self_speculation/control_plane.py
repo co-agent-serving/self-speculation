@@ -1226,6 +1226,11 @@ class SelfSpeculationControlPlane:
         for key in ("temperature", "top_p", "seed", "stop"):
             if payload.get(key) is not None:
                 completion_body[key] = payload[key]
+        if force_call and "stop" not in completion_body:
+            close_text = resolution.profile.close_text or tool_call_syntax(format_name).close
+            if close_text:
+                completion_body["stop"] = [close_text]
+                completion_body["include_stop_str_in_output"] = True
         return {
             "completion_body": completion_body,
             "decoder_name": resolution.profile.parser,

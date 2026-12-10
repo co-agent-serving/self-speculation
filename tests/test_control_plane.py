@@ -348,6 +348,8 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plan_d0["cache_mode"], "exact_ids")
         self.assertEqual(plan_d0["completion_body"]["max_tokens"], 128)
         self.assertEqual(plan_d0["completion_body"]["prompt"][:3], [10, 20, 30])
+        self.assertEqual(plan_d0["completion_body"]["stop"], ["</tool_call>"])
+        self.assertTrue(plan_d0["completion_body"]["include_stop_str_in_output"])
         self.assertTrue(plan_d0["decoder_prefix"].startswith("<tool_call>"))
 
         # d=1 continuation renders once with Actor's thinking kwargs, caches token IDs, and reuses them on repeat calls.
