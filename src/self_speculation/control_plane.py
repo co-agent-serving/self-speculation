@@ -563,7 +563,12 @@ class SnapshotForkRunner:
         self._touch_actor(actor_request.request_id).rendered_bases[renderer_key] = (actor_request, signature, base_prompt)
         return base_prompt
 
-    async def run(self, payload: Mapping[str, Any]) -> DraftRequest:
+    async def run(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        on_tool_call: Callable[[ToolCall], None] | None = None,
+    ) -> DraftRequest:
         fork_started_at = time.perf_counter()
         request_id = _payload_request_id(payload)
         context = payload.get("context") or {}
@@ -793,6 +798,11 @@ class SnapshotForkRunner:
                 newly_decoded = decoder.feed(chunk)
                 if newly_decoded:
                     decoded.extend(newly_decoded)
+                    if on_tool_call is not None:
+                        for coerced in _coerce_tool_call_arguments(
+                            newly_decoded, actor_request.tools, format_name=format_name
+                        ):
+                            on_tool_call(coerced)
                     decoded_logprob_count = len(logprob_tokens)
                     last_raw = newly_decoded[-1].raw or ""
                     buf = getattr(decoder, "buffer", "")
@@ -826,6 +836,11 @@ class SnapshotForkRunner:
                 tail_decoded = decoder.finish()
                 if tail_decoded:
                     decoded.extend(tail_decoded)
+                    if on_tool_call is not None:
+                        for coerced in _coerce_tool_call_arguments(
+                            tail_decoded, actor_request.tools, format_name=format_name
+                        ):
+                            on_tool_call(coerced)
                     decoded_logprob_count = len(logprob_tokens)
         finally:
             close = getattr(iterator, "aclose", None)
@@ -1417,7 +1432,12 @@ class SelfSpeculationControlPlane:
             state.external = bundle
             return await self._commit_bundle(bundle.request_id, state, wait_for_active=True)
 
-    async def fork(self, payload: Mapping[str, Any]) -> DraftReceipt:
+    async def fork(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        on_tool_call: Callable[[ToolCall], None] | None = None,
+    ) -> DraftReceipt:
         if self.fork_runner is None:
             raise RuntimeError("sidecar fork runner is not configured")
         request_id = _payload_request_id(payload)
@@ -1437,7 +1457,9 @@ class SelfSpeculationControlPlane:
             if not previous.done():
                 state.superseded_forks.add(previous)
                 previous.cancel()
-        fork_task: asyncio.Task[DraftRequest] = asyncio.create_task(self.fork_runner.run(payload))
+        fork_task: asyncio.Task[DraftRequest] = asyncio.create_task(
+            self.fork_runner.run(payload, on_tool_call=on_tool_call)
+        )
         state.active_forks.add(fork_task)
         try:
             draft = await fork_task
@@ -1664,7 +1686,69 @@ def install_self_speculation_routes(
         return receipt_payload(await _guard(control_plane.submit_candidates(await _json_body(request))))
 
     async def fork(request: Request) -> Response:
-        return receipt_payload(await _guard(control_plane.fork(await _json_body(request))))
+        payload = await _json_body(request)
+        options = payload.get("options")
+        if not (isinstance(options, Mapping) and options.get("stream") is True):
+            return receipt_payload(await _guard(control_plane.fork(payload)))
+        from fastapi.responses import StreamingResponse
+
+        queue: asyncio.Queue[bytes | None] = asyncio.Queue()
+        emitted = 0
+
+        def _emit_call(call: ToolCall) -> None:
+            nonlocal emitted
+            queue.put_nowait(
+                json_dumps_bytes({
+                    "event": "tool_call",
+                    "index": emitted,
+                    "call": {
+                        "name": call.name,
+                        "arguments": call.arguments,
+                        **({"call_id": call.call_id} if call.call_id is not None else {}),
+                        **({"format": call.format} if call.format is not None else {}),
+                    },
+                }) + b"\n"
+            )
+            emitted += 1
+
+        async def _run_fork() -> None:
+            try:
+                receipt = await control_plane.fork(payload, on_tool_call=_emit_call)
+                queue.put_nowait(
+                    json_dumps_bytes({
+                        "event": "done",
+                        "receipt": {
+                            "request_id": receipt.request_id,
+                            "registered": receipt.registered,
+                            "draft_token_count": receipt.draft_token_count,
+                            "accepted_token_count": receipt.accepted_token_count,
+                            "details": dict(receipt.details),
+                        },
+                    }) + b"\n"
+                )
+            except (TypeError, ValueError) as error:
+                queue.put_nowait(json_dumps_bytes({"event": "error", "status": 422, "detail": str(error)}) + b"\n")
+            except ControlRequestClosedError as error:
+                queue.put_nowait(json_dumps_bytes({"event": "error", "status": 409, "detail": str(error)}) + b"\n")
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                queue.put_nowait(json_dumps_bytes({"event": "error", "status": 503, "detail": str(error)}) + b"\n")
+            finally:
+                queue.put_nowait(None)
+
+        task = asyncio.create_task(_run_fork())
+
+        async def _stream():
+            try:
+                while (line := await queue.get()) is not None:
+                    yield line
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
+        return StreamingResponse(_stream(), media_type="application/x-ndjson")
 
     async def clear(request: Request) -> Response:
         request_id = str((await _json_body(request)).get("request_id") or "")
@@ -1679,7 +1763,7 @@ def install_self_speculation_routes(
         cached = bool(runner is not None and runner.max_cached_bases > 0)
         return _json_response({
             "capabilities": {
-                "fork": runner is not None, "candidates": True,
+                "fork": runner is not None, "fork_stream": runner is not None, "candidates": True,
                 "logprobs": bool(runner is not None and runner.engine.capabilities.logprobs), "provider": bool(provider),
             },
             "cached_context": cached, "prewarmed_context": bool(prewarmed_context and cached),

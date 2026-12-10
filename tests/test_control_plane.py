@@ -487,6 +487,36 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("ext.txt", fb_prior.submitted[-1].drafts[1].text)
         self.assertIn("1.txt", fb_prior.submitted[-1].drafts[2].text)
 
+    async def test_streaming_fork_ndjson_emits_calls_before_completion(self) -> None:
+        import json
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        multi_engine = FakeEngine([
+            StreamChunk(text='read","arguments":{"path":"a.py"}}\n</tool_call>\n', token_ids=(1, 2), usage={"cache_read_tokens": 10}),
+            StreamChunk(text='<tool_call>\n{"name":"read","arguments":{"path":"b.py"}}\n</tool_call>', token_ids=(3, 4), finish_reason="stop", usage={"cache_read_tokens": 10}),
+        ])
+        plane, _ = self._plane(multi_engine)
+        app = FastAPI()
+        install_self_speculation_routes(app, plane)
+        with TestClient(app) as client:
+            caps = client.get("/self-speculation/capabilities").json()
+            self.assertTrue(caps["capabilities"]["fork_stream"])
+            resp = client.post(
+                "/self-speculation/fork",
+                json={
+                    "request_id": "stream-1",
+                    "context": {"prompt": "p"},
+                    "snapshot": {"generated_text": ""},
+                    "options": {"stream": True, "max_calls": 4},
+                },
+            )
+            self.assertEqual(resp.status_code, 200)
+            events = [json.loads(line) for line in resp.text.splitlines() if line.strip()]
+        self.assertEqual([e["event"] for e in events], ["tool_call", "tool_call", "done"])
+        self.assertEqual([e["call"]["arguments"]["path"] for e in events[:2]], ["a.py", "b.py"])
+        self.assertTrue(events[2]["receipt"]["registered"])
+
 
 if __name__ == "__main__":
     unittest.main()
