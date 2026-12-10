@@ -390,6 +390,32 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(render_calls, 1)
         self.assertEqual(plan_d1_repeat["completion_body"]["prompt"], plan_d1["completion_body"]["prompt"])
 
+        # Incremental prefix tokenization across turns reuses cached prefix IDs without re-encoding the full prompt.
+        plane.fork_runner.token_decoder = lambda ids: "".join(chr(t) for t in ids)
+        encoded_lens: list[int] = []
+        def char_encode(s: str) -> list[int]:
+            encoded_lens.append(len(s))
+            return [ord(c) for c in s]
+        base_prefix = "system-header-and-long-history-" * 4
+        p_t1 = plane.plan_kv_shared_chat_request(
+            {**d1_payload, "messages": [{"role": "user", "content": "t1"}]},
+            render_prompt=lambda m, _t, _kw: base_prefix + "turn1\n<think>\n",
+            encode_tokens=char_encode,
+        )
+        encoded_lens.clear()
+        p_t2 = plane.plan_kv_shared_chat_request(
+            {**d1_payload, "messages": [{"role": "user", "content": "t2"}]},
+            render_prompt=lambda m, _t, _kw: base_prefix + "turn1\n<|im_end|>\nturn2\n<think>\n",
+            encode_tokens=char_encode,
+        )
+        self.assertIsNotNone(p_t1)
+        self.assertIsNotNone(p_t2)
+        self.assertEqual(
+            p_t2["completion_body"]["prompt"][: len(base_prefix) + len("turn1\n<|im_end|>\nturn2\n<think>\n")],
+            [ord(c) for c in (base_prefix + "turn1\n<|im_end|>\nturn2\n<think>\n")],
+        )
+        self.assertLess(max(encoded_lens), len(base_prefix))
+
         # Actor requests (with request_id) are never rewritten.
         self.assertIsNone(plane.plan_kv_shared_chat_request(
             {

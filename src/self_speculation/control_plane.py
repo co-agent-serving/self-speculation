@@ -59,6 +59,9 @@ MAX_CACHED_TOKEN_SEQUENCES = 256
 DEFAULT_MAX_GENERATED_TOKENS = 131072
 FORK_SUPERSESSION_LAG_TOKENS = 8
 MAX_CACHED_ACTOR_PROMPTS = 32
+INCREMENTAL_TOKENIZE_BACKOFF_TOKENS = 32
+INCREMENTAL_TOKENIZE_MIN_OVERLAP_CHARS = 16
+MAX_PREFIX_RING_PER_KEY = 4
 
 
 class ControlRequestClosedError(RuntimeError):
@@ -1100,6 +1103,7 @@ class SelfSpeculationControlPlane:
         self._actor_req_prefix_sig: dict[str, tuple[str, bytes]] = {}
         self._actor_prompt_id_cache: dict[tuple[str, bytes], tuple[list[int], str]] = {}
         self._drafter_prefix_id_cache: dict[tuple[str, bytes, bytes], tuple[list[int], str]] = {}
+        self._drafter_text_prefix_ring: dict[tuple[str, bytes], list[tuple[str, list[int]]]] = {}
         self._drafter_render_lock = threading.Lock()
 
     def _open_id(self, request_id: str) -> str | None:
@@ -1138,6 +1142,65 @@ class SelfSpeculationControlPlane:
             while len(self._actor_prompt_id_cache) > MAX_CACHED_ACTOR_PROMPTS:
                 del self._actor_prompt_id_cache[next(iter(self._actor_prompt_id_cache))]
         return ok
+
+    def _encode_rendered_incremental(
+        self,
+        ring_key: tuple[str, bytes],
+        rendered: str,
+        encode_tokens: Any,
+    ) -> list[int]:
+        """Reuse verified prefix token IDs across turns/continuations with exact BPE-boundary proof."""
+        ring = self._drafter_text_prefix_ring.get(ring_key)
+        token_decoder = self.fork_runner.token_decoder if self.fork_runner is not None else None
+        if ring and token_decoder is not None:
+            best_len = 0
+            best_match: tuple[list[int], int] | None = None
+            for prev_text, prev_ids in reversed(ring):
+                if len(prev_ids) <= INCREMENTAL_TOKENIZE_BACKOFF_TOKENS:
+                    continue
+                tail_ids = prev_ids[-INCREMENTAL_TOKENIZE_BACKOFF_TOKENS:]
+                tail_raw = token_decoder(tail_ids)
+                if inspect.isawaitable(tail_raw) or not isinstance(tail_raw, str) or not tail_raw:
+                    continue
+                if not prev_text.endswith(tail_raw):
+                    continue
+                prefix_len = len(prev_text) - len(tail_raw)
+                if (
+                    prefix_len <= best_len
+                    or len(rendered) < prefix_len + INCREMENTAL_TOKENIZE_MIN_OVERLAP_CHARS
+                    or not rendered.startswith(prev_text[:prefix_len])
+                    or rendered[prefix_len : prefix_len + INCREMENTAL_TOKENIZE_MIN_OVERLAP_CHARS]
+                    != tail_raw[:INCREMENTAL_TOKENIZE_MIN_OVERLAP_CHARS]
+                ):
+                    continue
+                # Runtime proof: re-encoding tail_raw from string start must reproduce the exact cached tail IDs
+                # (guards against SentencePiece add_prefix_space or tokenizer-specific BOS boundary shifts).
+                if [int(t) for t in encode_tokens(tail_raw)] == tail_ids:
+                    best_len = prefix_len
+                    best_match = (prev_ids[:-INCREMENTAL_TOKENIZE_BACKOFF_TOKENS], prefix_len)
+            if best_match is not None:
+                prefix_ids, prefix_len = best_match
+                rendered_ids = [*prefix_ids, *[int(t) for t in encode_tokens(rendered[prefix_len:])]]
+                self._remember_rendered_prefix(ring_key, rendered, rendered_ids)
+                return rendered_ids
+        rendered_ids = [int(t) for t in encode_tokens(rendered)]
+        if rendered_ids:
+            self._remember_rendered_prefix(ring_key, rendered, rendered_ids)
+        return rendered_ids
+
+    def _remember_rendered_prefix(
+        self,
+        ring_key: tuple[str, bytes],
+        rendered: str,
+        rendered_ids: list[int],
+    ) -> None:
+        ring = self._drafter_text_prefix_ring.setdefault(ring_key, [])
+        ring[:] = [(t, ids) for (t, ids) in ring if t != rendered]
+        ring.append((rendered, rendered_ids))
+        if len(ring) > MAX_PREFIX_RING_PER_KEY:
+            del ring[: len(ring) - MAX_PREFIX_RING_PER_KEY]
+        while len(self._drafter_text_prefix_ring) > MAX_CACHED_ACTOR_PROMPTS:
+            del self._drafter_text_prefix_ring[next(iter(self._drafter_text_prefix_ring))]
 
     def plan_kv_shared_chat_request(
         self,
@@ -1187,7 +1250,7 @@ class SelfSpeculationControlPlane:
                         rendered, StreamSnapshot(), tool_format=format_name, profile=resolution.profile
                     )
                     suffix_text = cont.forced_suffix if force_call else cont.forced_suffix[: len(cont.forced_suffix) - len(cont.decoder_prefix)]
-                    rendered_ids = [int(t) for t in encode_tokens(rendered)]
+                    rendered_ids = self._encode_rendered_incremental((model, kw_key), rendered, encode_tokens)
                     suffix_ids = [int(t) for t in encode_tokens(suffix_text)]
                     if drafter_cache_key is not None and rendered_ids:
                         tail = rendered[-min(len(rendered), ACTOR_PROMPT_TAIL_CHARS) :]
