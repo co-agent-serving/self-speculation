@@ -20,9 +20,13 @@ classifiers = [
 [project.optional-dependencies]
 http = ["httpx>=0.27"]
 server = ["fastapi>=0.115"]
+gateway = ["fastapi>=0.115", "httpx>=0.27", "uvicorn>=0.30", "orjson>=3.10"]
 transformers = ["torch>=2.2", "transformers>=5.0,<6"]
 llama-cpp = ["llama-cpp-python>=0.3.35,<0.4"]
 test = ["fastapi>=0.115", "httpx>=0.27"]
+
+[project.scripts]
+self-speculation-gateway = "self_speculation.gateway:main"
 
 [project.entry-points."vllm.endpoint_plugins"]
 self_speculation = "self_speculation.integrations.vllm:SelfSpeculationEndpointPlugin"

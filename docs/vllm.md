@@ -115,6 +115,34 @@ when vLLM next invokes the proposer. If the request ends immediately after an
 offer, cleanup reports that last offer as unresolved instead of treating it as
 a rejection. This telemetry changes no candidate ordering or proposal length.
 
+## Unified KV-shared OpenAI gateway (recommended)
+
+For maximum inference throughput on both GPU and NPU servers, run the built-in
+unified gateway (`self_speculation.gateway` / `self-speculation-gateway`) in
+front of the OpenAI-compatible inference engine:
+
+```bash
+pip install -e ".[gateway]"
+self-speculation-gateway \
+  --model YOUR_MODEL \
+  --upstream-url http://127.0.0.1:8000 \
+  --host 127.0.0.1 --port 8010 \
+  --max-context 65536 --max-draft-tokens 64
+```
+
+The gateway proxies `/v1/*` and hosts `/self-speculation/*` on one port:
+
+- Requests `return_token_ids: true` on proxied streaming Actor chat completions
+  so `SelfSpeculationControlPlane` captures exact `prompt_token_ids` and
+  streamed `token_ids` for zero-drift D1 fork KV reuse, strips the
+  gateway-injected prompt echo from chunk 0, and releases queued pre-stream
+  forks only after Actor prompt prefill completes.
+- Rewrites eligible no-thinking streaming Drafter `/v1/chat/completions` calls
+  to `/v1/completions` over the Actor's cached KV prefix and translates the
+  stream back into standard OpenAI `tool_calls` SSE chunks.
+- Decompresses `Content-Encoding: gzip` request bodies transparently across
+  both `/v1/*` and `/self-speculation/*`.
+
 ## Agent sidecar for unified candidates and self-fork
 
 The vLLM endpoint plugin can accept external candidates directly, but it does

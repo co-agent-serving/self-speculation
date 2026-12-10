@@ -77,6 +77,14 @@ from .forks import (
     ForkRequestBuilder,
     PrefixForkBuilder,
 )
+from .gateway import (
+    EventSink,
+    GatewayConfig,
+    build_special_tag_encoder,
+    create_gateway_app,
+    decompress_gzip_body,
+    make_jsonl_event_sink,
+)
 from .integrations import (
     SGLANG_CONTROL_PREFIX,
     SGLangHTTPDraftFeedback,
@@ -195,6 +203,8 @@ __all__ = [
     "DraftVerificationStep",
     "FormatterRegistrationError",
     "DraftSubmittedEvent",
+    "EventSink",
+    "GatewayConfig",
     "HTTPDraftFeedback",
     "CallableForkBuilder",
     "ForkBuildError",
@@ -282,6 +292,9 @@ __all__ = [
     "VLLMRequestNotActiveError",
     "__version__",
     "DEFAULT_REASONING_ENVELOPES",
+    "build_special_tag_encoder",
+    "create_gateway_app",
+    "decompress_gzip_body",
     "default_decoder",
     "default_draft_boundary",
     "default_tool_call_formatter_registry",
@@ -298,6 +311,7 @@ __all__ = [
     "install_vllm_worker_rpc",
     "install_sglang_plugin",
     "install_self_speculation_routes",
+    "make_jsonl_event_sink",
     "render_qwen_json_tool_prompt",
     "validate_request",
     "verify_fork_cache",
