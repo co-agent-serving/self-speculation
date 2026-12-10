@@ -665,6 +665,10 @@ class SnapshotForkRunner:
             stop_sequences = (close_text,)
             extra.setdefault("include_stop_str_in_output", True)
 
+        effective_max_draft_tokens = min(
+            _positive_integer(options.get("max_draft_tokens"), field="max_draft_tokens", fallback=self.max_draft_tokens),
+            self.max_draft_tokens,
+        )
         used_exact_token_ids = False
         close_ids: tuple[int, ...] = ()
         boundary_ids: tuple[int, ...] = ()
@@ -673,10 +677,12 @@ class SnapshotForkRunner:
         track_tc_prefix = False
         actor_close_pos = -1
         actor_boundary_pos = -1
+        snapshot_gen_len = 0
         last_checked_gen_len = 0
         if actor_prompt_ids is not None and entry is not None:
             gen_ids = list(entry.generated_ids)
-            last_checked_gen_len = len(gen_ids)
+            snapshot_gen_len = len(gen_ids)
+            last_checked_gen_len = snapshot_gen_len
             if continuation.reasoning_format is not None:
                 envelope = next(
                     (e for e in self.continuation_planner.envelopes if e.name == continuation.reasoning_format),
@@ -712,7 +718,7 @@ class SnapshotForkRunner:
         fork_request = await PrefixForkBuilder(
             forced_prefix=continuation.forced_suffix,
             base_prompt=base_prompt,
-            max_tokens=max_tokens,
+            max_tokens=min(max_tokens, effective_max_draft_tokens),
             temperature=temperature,
             stop=stop_sequences,
             extra=extra,
@@ -725,10 +731,6 @@ class SnapshotForkRunner:
         if decoder_name == "auto" and resolution is not None:
             decoder_name = resolution.profile.parser
         decoder = self.parser_registry.decoder(decoder_name, initial_text=continuation.decoder_prefix)
-        effective_max_draft_tokens = min(
-            _positive_integer(options.get("max_draft_tokens"), field="max_draft_tokens", fallback=self.max_draft_tokens),
-            self.max_draft_tokens,
-        )
         inner_prefix = (
             continuation.decoder_prefix[len(continuation.boundary) :].lstrip()
             if continuation.boundary and continuation.decoder_prefix.startswith(continuation.boundary)
@@ -787,7 +789,7 @@ class SnapshotForkRunner:
                 if first_chunk_ms is None:
                     first_chunk_ms = (time.perf_counter() - fork_built_at) * 1000
                 output_chunks += int(chunk.has_output)
-                chunk_tokens = max(len(chunk.token_ids), len(chunk.logprobs))
+                chunk_tokens = max(len(chunk.token_ids), len(chunk.logprobs), int(chunk.has_output))
                 decoded_tokens += chunk_tokens
                 logprob_tokens.extend(chunk.logprobs)
                 if chunk.finish_reason is not None:
@@ -823,8 +825,13 @@ class SnapshotForkRunner:
                             or trailing_tokens >= MAX_TRAILING_TOKENS_AFTER_CALL
                         )
                     )
+                    actor_advanced = (
+                        used_exact_token_ids
+                        and (last_checked_gen_len - snapshot_gen_len) >= FORK_SUPERSESSION_LAG_TOKENS
+                    )
                     if (
                         reached_max
+                        or actor_advanced
                         or decoded_tokens >= effective_max_draft_tokens
                         or _trailing_exited_tool_calls(
                             trailing_after_call, continuation.boundary, close_text, inner_prefix
