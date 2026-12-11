@@ -64,7 +64,10 @@ OPENAI_API_PREFIX = "/v1"
 CHAT_COMPLETION_ID_HEX_LENGTH = 16
 TOOL_CALL_ID_HEX_LENGTH = 12
 FALLBACK_SPECIAL_TAGS = ("<tool_call>", "</tool_call>", "<think>", "</think>")
-HOP_BY_HOP_REQUEST_HEADERS = frozenset({"host", "content-length", "transfer-encoding", "content-encoding"})
+ACTOR_REQUEST_ID_HEADER = "x-speculation-actor-id"
+HOP_BY_HOP_REQUEST_HEADERS = frozenset(
+    {"host", "content-length", "transfer-encoding", "content-encoding", ACTOR_REQUEST_ID_HEADER}
+)
 HOP_BY_HOP_RESPONSE_HEADERS = frozenset({"content-length", "transfer-encoding", "content-encoding"})
 
 EventSink = Callable[[dict[str, Any]], None]
@@ -496,6 +499,7 @@ def create_gateway_app(
             headers["x-request-id"] = req_id
         t_start = time.perf_counter()
 
+        actor_req_id = (request.headers.get(ACTOR_REQUEST_ID_HEADER) or "").strip() or None
         kv_plan: dict[str, Any] | None = None
         release_prefill = lambda _warmed=False: None
         if (
@@ -505,7 +509,7 @@ def create_gateway_app(
             try:
                 prefix_sig = control_plane.prefix_signature(parsed_body)
                 release_prefill = await control_plane.acquire_prefix_prefill(
-                    parsed_body, timeout_s=config.prewarm_wait_s, prefix_sig=prefix_sig
+                    parsed_body, timeout_s=config.prewarm_wait_s, prefix_sig=prefix_sig, actor_request_id=actor_req_id
                 )
                 render = lambda m, t, kw: _apply_chat_template(tokenizer, m, t, tokenize=False, kwargs=dict(kw))
                 if control_plane.has_cached_prefix(prefix_sig):
@@ -652,7 +656,12 @@ def create_gateway_app(
             request.method, f"{OPENAI_API_PREFIX}/{path}",
             params=request.query_params, headers=headers, content=forward_body,
         )
-        upstream_resp = await client.send(upstream_req, stream=True)
+        try:
+            upstream_resp = await client.send(upstream_req, stream=True)
+        except Exception:
+            if is_chat and req_id is not None and is_streaming_chat:
+                control_plane.mark_actor_prefill_ready(req_id)
+            raise
         resp_headers = {k: v for k, v in upstream_resp.headers.items() if k.lower() not in HOP_BY_HOP_RESPONSE_HEADERS}
 
         async def body_stream():

@@ -56,6 +56,7 @@ MAX_CACHED_BOUNDARIES = 64
 MAX_CACHED_TOKEN_SEQUENCES = 256
 DEFAULT_MAX_GENERATED_TOKENS = 131072
 MAX_CACHED_ACTOR_PROMPTS = 32
+MAX_INFLIGHT_ACTOR_REQUESTS = MAX_CACHED_ACTOR_PROMPTS * 4
 INCREMENTAL_TOKENIZE_BACKOFF_TOKENS = 32
 INCREMENTAL_TOKENIZE_MIN_OVERLAP_CHARS = 16
 MAX_PREFIX_RING_PER_KEY = 4
@@ -995,6 +996,7 @@ class SelfSpeculationControlPlane:
         self._actor_thinking_kwargs: dict[str, dict[str, Any]] = {}
         self._actor_req_prefix_sig: dict[str, tuple[str, bytes]] = {}
         self._actor_sig_prefill: dict[tuple[str, bytes], asyncio.Event] = {}
+        self._actor_id_prefill: dict[str, asyncio.Event] = {}
         self._warmed_prefix_sigs: dict[tuple[str, bytes], None] = {}
         self._actor_prompt_id_cache: dict[tuple[str, bytes], tuple[list[int], str]] = {}
         self._drafter_prefix_id_cache: dict[tuple[str, bytes, bytes], tuple[list[int], str]] = {}
@@ -1022,11 +1024,17 @@ class SelfSpeculationControlPlane:
                     self._actor_req_prefix_sig[n] = sig
                     if wait_for_prefill and sig not in self._actor_prompt_id_cache:
                         self._actor_sig_prefill.setdefault(sig, asyncio.Event())
-                    while len(self._actor_req_prefix_sig) > MAX_CACHED_ACTOR_PROMPTS * 4:
+                    while len(self._actor_req_prefix_sig) > MAX_INFLIGHT_ACTOR_REQUESTS:
                         evicted_sig = self._actor_req_prefix_sig.pop(next(iter(self._actor_req_prefix_sig)))
                         if (ev := self._actor_sig_prefill.pop(evicted_sig, None)) is not None:
                             ev.set()
+        if not ok or not wait_for_prefill:
+            self._signal_actor_id_prefill(n)
         return ok
+
+    def _signal_actor_id_prefill(self, request_id: str) -> None:
+        if (ev := self._actor_id_prefill.pop(request_id, None)) is not None:
+            ev.set()
 
     def register_actor_token_ids(
         self, request_id: str, prompt_token_ids: Sequence[int], *, prompt_text: str | None = None
@@ -1047,6 +1055,8 @@ class SelfSpeculationControlPlane:
                     self._remember_rendered_prefix((sig[0], json_dumps_bytes(actor_kw, sort_keys=True)), text, ids)
             if (ev := self._actor_sig_prefill.pop(sig, None)) is not None:
                 ev.set()
+        if ok:
+            self._signal_actor_id_prefill(n)
         return ok
 
     def _mark_prefix_warm(self, sig: tuple[str, bytes]) -> None:
@@ -1067,6 +1077,7 @@ class SelfSpeculationControlPlane:
         *,
         timeout_s: float,
         prefix_sig: tuple[str, bytes] | None = None,
+        actor_request_id: str | None = None,
     ) -> Any:
         """Coalesce concurrent no-thinking drafters onto a single in-flight Actor or leader-Drafter prefill."""
         noop = lambda _warmed=False: None
@@ -1075,6 +1086,23 @@ class SelfSpeculationControlPlane:
         sig = prefix_sig if prefix_sig is not None else _chat_prefix_signature(payload)
         if sig is None or sig in self._actor_prompt_id_cache or sig in self._warmed_prefix_sigs:
             return noop
+        actor_id = str(actor_request_id or "").strip() or None
+        if actor_id is not None and actor_id not in self._closed_requests:
+            actor_entry = self.fork_runner._actors.get(actor_id)
+            if actor_entry is None or not actor_entry.prefill_ready.is_set():
+                id_ev = self._actor_id_prefill.setdefault(actor_id, asyncio.Event())
+                while len(self._actor_id_prefill) > MAX_INFLIGHT_ACTOR_REQUESTS:
+                    evicted_id = next(iter(self._actor_id_prefill))
+                    if evicted_id == actor_id:
+                        break
+                    self._signal_actor_id_prefill(evicted_id)
+                try:
+                    await asyncio.wait_for(id_ev.wait(), timeout=timeout_s)
+                except asyncio.TimeoutError:
+                    if self._actor_id_prefill.get(actor_id) is id_ev and not id_ev.is_set():
+                        self._signal_actor_id_prefill(actor_id)
+                if sig in self._actor_prompt_id_cache or sig in self._warmed_prefix_sigs:
+                    return noop
         ev = self._actor_sig_prefill.get(sig)
         if ev is not None and not ev.is_set():
             try:
@@ -1289,6 +1317,7 @@ class SelfSpeculationControlPlane:
     def mark_actor_prefill_ready(self, request_id: str) -> None:
         if self.fork_runner is not None and (normalized := str(request_id or "").strip()):
             self.fork_runner.mark_actor_prefill_ready(normalized)
+            self._signal_actor_id_prefill(normalized)
             if (sig := self._actor_req_prefix_sig.get(normalized)) is not None:
                 if (ev := self._actor_sig_prefill.pop(sig, None)) is not None:
                     ev.set()
@@ -1461,6 +1490,7 @@ class SelfSpeculationControlPlane:
             await asyncio.gather(*pending_feedback, return_exceptions=True)
         if self.fork_runner is not None:
             self.fork_runner.evict_cached_base(request_id)
+        self._signal_actor_id_prefill(request_id)
         if (sig := self._actor_req_prefix_sig.pop(request_id, None)) is not None:
             if (ev := self._actor_sig_prefill.pop(sig, None)) is not None:
                 ev.set()

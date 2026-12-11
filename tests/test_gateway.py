@@ -242,7 +242,27 @@ class GatewayTest(unittest.TestCase):
             self.assertEqual(render_calls, 0)
             self.assertEqual(plan["completion_body"]["prompt"][:3], [10, 20, 30])
 
-            # Concurrent Drafters arriving before Actor coalesce behind the first Drafter's prefill.
+            # Drafter arriving before Actor via x-speculation-actor-id waits for Actor's exact prompt IDs.
+            early_messages = [{"role": "user", "content": "drafter-before-actor"}]
+            early_actor = {**actor_body, "request_id": "req-late-actor", "messages": early_messages}
+            early_drafter = {**drafter_body, "messages": early_messages}
+            early_wait = asyncio.create_task(
+                cp.acquire_prefix_prefill(early_drafter, timeout_s=1.0, actor_request_id="req-late-actor")
+            )
+            await asyncio.sleep(0.01)
+            self.assertFalse(early_wait.done())
+            cp.register_actor_context("req-late-actor", early_actor, wait_for_prefill=True)
+            cp.register_actor_token_ids("req-late-actor", [40, 50, 60], prompt_text="<|im_start|>assistant\n<think>\n")
+            (await early_wait)(False)
+            early_plan = cp.plan_kv_shared_chat_request(
+                early_drafter, render_prompt=fail_render, encode_tokens=lambda text: [ord(ch) for ch in text[:4]]
+            )
+            self.assertIsNotNone(early_plan)
+            self.assertEqual(early_plan["cache_mode"], "exact_ids")
+            self.assertEqual(early_plan["completion_body"]["prompt"][:3], [40, 50, 60])
+            self.assertEqual(render_calls, 0)
+
+            # Concurrent Drafters without an Actor ID coalesce behind the first Drafter's prefill.
             drafter_pre = {**drafter_body, "messages": [{"role": "user", "content": "drafter-first"}]}
             leader_release = await cp.acquire_prefix_prefill(drafter_pre, timeout_s=1.0)
             follower_task = asyncio.create_task(cp.acquire_prefix_prefill(drafter_pre, timeout_s=1.0))
