@@ -589,7 +589,6 @@ def install_vllm_http_routes(
     async def when_request_active(callback: Callable[[], Awaitable[Any]]) -> Any:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + registration_wait_timeout
-        delay = min(registration_retry_interval, 0.002)
         while True:
             try:
                 return await callback()
@@ -597,8 +596,7 @@ def install_vllm_http_routes(
                 remaining = deadline - loop.time()
                 if remaining <= 0:
                     raise
-                await asyncio.sleep(min(delay, remaining))
-                delay = min(delay * 2.0, registration_retry_interval)
+                await asyncio.sleep(min(registration_retry_interval, remaining))
 
     def request_from_payload(payload: Mapping[str, Any]) -> DraftRequest:
         boundary_payload = payload.get("boundary")

@@ -48,7 +48,6 @@ from .protocols import (
 
 
 DEFAULT_FORK_MAX_TOKENS = 512
-MAX_PREWARM_WAIT_SECONDS = 4.0
 ACTOR_PROMPT_TAIL_TOKENS = 24
 ACTOR_PROMPT_TAIL_CHARS = 192
 CANDIDATE_ID_HASH_LENGTH = 16
@@ -58,7 +57,6 @@ DEFAULT_MAX_GENERATED_TOKENS = 131072
 MAX_CACHED_ACTOR_PROMPTS = 32
 MAX_INFLIGHT_ACTOR_REQUESTS = MAX_CACHED_ACTOR_PROMPTS * 4
 INCREMENTAL_TOKENIZE_BACKOFF_TOKENS = 32
-INCREMENTAL_TOKENIZE_MIN_OVERLAP_CHARS = 16
 MAX_PREFIX_RING_PER_KEY = 4
 
 
@@ -506,7 +504,7 @@ class SnapshotForkRunner:
             wait_s = self.prewarm_wait_s
             raw_wait_ms = options.get("prewarm_wait_ms")
             if isinstance(raw_wait_ms, (int, float)) and not isinstance(raw_wait_ms, bool) and raw_wait_ms > 0:
-                wait_s = max(wait_s, min(MAX_PREWARM_WAIT_SECONDS, float(raw_wait_ms) / 1000.0))
+                wait_s = max(wait_s, float(raw_wait_ms) / 1000.0)
             if wait_s > 0:
                 wait_t0 = time.perf_counter()
                 await self._wait_for_prewarmed_context(request_id, wait_s)
@@ -1151,10 +1149,9 @@ class SelfSpeculationControlPlane:
                 prefix_len = len(prev_text) - len(tail_raw)
                 if (
                     prefix_len <= best_len
-                    or len(rendered) < prefix_len + INCREMENTAL_TOKENIZE_MIN_OVERLAP_CHARS
+                    or len(rendered) <= prefix_len
                     or not rendered.startswith(prev_text[:prefix_len])
-                    or rendered[prefix_len : prefix_len + INCREMENTAL_TOKENIZE_MIN_OVERLAP_CHARS]
-                    != tail_raw[:INCREMENTAL_TOKENIZE_MIN_OVERLAP_CHARS]
+                    or rendered[prefix_len] != tail_raw[0]
                 ):
                     continue
                 # Runtime proof: re-encoding tail_raw from string start must reproduce the exact cached tail IDs
