@@ -79,7 +79,6 @@ class GatewayConfig:
     max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS
     max_draft_tokens: int = DEFAULT_MAX_DRAFT_TOKENS
     max_candidates: int = DEFAULT_MAX_CANDIDATES
-    max_self_drafts: int | None = None
     cache_policy: ForkCachePolicy = "prefer"
     prewarm_wait_s: float = DEFAULT_PREWARM_WAIT_S
     trust_remote_code: bool = True
@@ -430,12 +429,10 @@ def create_gateway_app(
                 emit({"event": "clear", "request_id": request_id, "verification": outcome.to_mapping() if outcome else None})
                 return outcome
 
-        cp_kwargs = {"max_self_drafts": config.max_self_drafts} if config.max_self_drafts is not None else {}
         control_plane = _InstrumentedControlPlane(
             feedback,
             CandidateBundleBuilder(encode_draft, max_candidates=config.max_candidates, max_draft_tokens=config.max_draft_tokens),
             fork_runner=fork_runner,
-            **cp_kwargs,
         )
 
     @asynccontextmanager
@@ -733,7 +730,6 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--max-context", type=int, default=DEFAULT_MAX_CONTEXT_TOKENS)
     parser.add_argument("--max-draft-tokens", type=int, default=DEFAULT_MAX_DRAFT_TOKENS)
     parser.add_argument("--max-candidates", type=int, default=DEFAULT_MAX_CANDIDATES)
-    parser.add_argument("--max-self-drafts", type=int, default=None)
     parser.add_argument("--cache-policy", default="prefer")
     parser.add_argument("--prewarm-wait-s", type=float, default=DEFAULT_PREWARM_WAIT_S)
     parser.add_argument("--auth-token", default=None)
@@ -745,7 +741,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     config = GatewayConfig(
         model=args.model, upstream_url=args.upstream_url, max_context_tokens=args.max_context,
         max_draft_tokens=args.max_draft_tokens, max_candidates=args.max_candidates,
-        max_self_drafts=args.max_self_drafts, cache_policy=args.cache_policy,
+        cache_policy=args.cache_policy,
         prewarm_wait_s=args.prewarm_wait_s, auth_token=args.auth_token,
         local_files_only=not args.no_local_files_only, enable_kv_shared_drafter=not args.no_kv_shared_drafter,
     )

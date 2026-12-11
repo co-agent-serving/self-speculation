@@ -20,10 +20,8 @@ from self_speculation import (
     SelfSpeculationControlPlane,
     SnapshotForkRunner,
     StreamChunk,
-    TokenLogprob,
     install_self_speculation_routes,
 )
-from self_speculation.control_plane import _tool_name_logprobs
 
 
 def tokenize(text: str) -> list[int]:
@@ -67,7 +65,6 @@ class FakeEngine:
         self.chunks = list(chunks) if chunks is not None else [
             StreamChunk(
                 text='read","arguments":{"path":"a.txt"}}\n</tool_call>', token_ids=(1, 2, 3, 4),
-                logprobs=(TokenLogprob("read", -0.1), TokenLogprob("a.txt", -0.2)),
                 finish_reason="stop", usage={"cache_read_tokens": 12, "prompt_tokens": 20},
             )
         ]
@@ -124,10 +121,10 @@ class CandidateBundleBuilderTest(unittest.IsolatedAsyncioTestCase):
 
 
 class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
-    def _plane(self, engine: FakeEngine, feedback: FakeFeedback | None = None, *, max_draft_tokens: int = 128, max_self_drafts: int = 2, prewarm_wait_s: float = 0.0, token_decoder=None) -> tuple[SelfSpeculationControlPlane, FakeFeedback]:
+    def _plane(self, engine: FakeEngine, feedback: FakeFeedback | None = None, *, max_draft_tokens: int = 128, prewarm_wait_s: float = 0.0, token_decoder=None) -> tuple[SelfSpeculationControlPlane, FakeFeedback]:
         fb = feedback or FakeFeedback()
         runner = SnapshotForkRunner(engine=engine, tokenizer=tokenize, max_draft_tokens=max_draft_tokens, prewarm_wait_s=prewarm_wait_s, token_decoder=token_decoder)
-        return SelfSpeculationControlPlane(fb, CandidateBundleBuilder(tokenize, max_draft_tokens=max_draft_tokens), fork_runner=runner, max_self_drafts=max_self_drafts), fb
+        return SelfSpeculationControlPlane(fb, CandidateBundleBuilder(tokenize, max_draft_tokens=max_draft_tokens), fork_runner=runner), fb
 
     async def test_merges_dedups_and_installs_http_routes(self) -> None:
         engine = FakeEngine()
@@ -147,7 +144,7 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
             "request_id": "actor-1",
             "context": {"prompt": "<|im_start|>assistant\n<think>\n"},
             "snapshot": {"generated_text": "check a.txt", "token_count": 3},
-            "options": {"require_logprobs": True, "max_calls": 1},
+            "options": {"max_calls": 1},
         })
         self.assertTrue(receipt.registered)
         # Agreeing self-fork merges metadata with ext-1 rather than duplicating.
@@ -179,7 +176,7 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
             })
             self.assertEqual(late.status_code, 409)
 
-    async def test_qwen4_xml_coercion_multi_call_and_per_call_logprobs(self) -> None:
+    async def test_qwen4_xml_coercion_and_multi_call(self) -> None:
         xml = (
             "<function=read><parameter=path>a.txt</parameter><parameter=limit>10</parameter></function></tool_call>\n"
             "<tool_call>\n<function=grep><parameter=pattern>foo</parameter></function></tool_call>"
@@ -188,10 +185,6 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
             StreamChunk(
                 text=xml,
                 token_ids=tuple(range(1, 12)),
-                logprobs=(
-                    TokenLogprob("<function=read><parameter=path>a.txt</parameter><parameter=limit>10</parameter></function></tool_call>\n", -0.1),
-                    TokenLogprob("<tool_call>\n<function=grep><parameter=pattern>foo</parameter></function></tool_call>", -0.4),
-                ),
                 finish_reason="stop",
                 usage={"cache_read_tokens": 50, "prompt_tokens": 60},
             )
@@ -208,19 +201,11 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
                 }],
             },
             "snapshot": {"generated_text": ""},
-            "options": {"actor_profile": "qwen4_xml", "max_calls": 2, "require_logprobs": True},
+            "options": {"actor_profile": "qwen4_xml", "max_calls": 2},
         })
         obs = receipt.details["bundle"]["candidates"][0]
         self.assertEqual(len(obs["tool_calls"]), 2)
         self.assertEqual(obs["tool_calls"][0]["arguments"]["limit"], 10)
-        self.assertEqual(len(obs["fork"]["logprobs"]["per_call"]), 2)
-
-        # Tool name logprobs skip earlier argument occurrences of the tool name.
-        stats = _tool_name_logprobs(
-            (TokenLogprob('{"arg":"read"} ', -2.0), TokenLogprob("<function=", -0.5), TokenLogprob("read", -0.05), TokenLogprob(">", -0.01)),
-            (type("C", (), {"name": "read", "raw": "<function=read>"})(),),
-        )
-        self.assertAlmostEqual(stats["minimum"], -0.05)
 
     async def test_exact_token_ids_prewarm_and_superseded_cancellation(self) -> None:
         gate = asyncio.Event()
@@ -448,7 +433,7 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
             encode_tokens=lambda s: [1],
         ))
 
-    async def test_cache_miss_409_fallback_and_prior_self_drafts(self) -> None:
+    async def test_cache_miss_409_fallback_and_latest_self_draft(self) -> None:
         miss_engine = FakeEngine([
             StreamChunk(text='read","arguments":{}}\n</tool_call>', token_ids=(1,), finish_reason="stop", usage={"cache_read_tokens": 0})
         ])
@@ -464,7 +449,7 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r409.details["d3_skipped"], "request_not_active")
         self.assertEqual(len(r409.details["bundle"]["candidates"]), 1)
 
-        # Distinct second self-fork retains prior self-draft in D3 bundle newest-first.
+        # Latest self-fork replaces earlier self-fork in the D3 bundle ahead of external drafts.
         seq = [
             'read","arguments":{"path":"1.txt"}}\n</tool_call>',
             'read","arguments":{"path":"2.txt"}}\n</tool_call>',
@@ -475,17 +460,16 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
                 text = seq.pop(0)
                 yield StreamChunk(text=text, token_ids=(1, 2), finish_reason="stop", usage={"cache_read_tokens": 10})
 
-        plane_prior, fb_prior = self._plane(MultiCallEngine(), max_self_drafts=2)
-        await plane_prior.submit_candidates({
+        plane_latest, fb_latest = self._plane(MultiCallEngine())
+        await plane_latest.submit_candidates({
             "request_id": "p",
             "candidates": [{"id": "ext", "sources": ["drafter"], "tool_call": {"name": "read", "arguments": {"path": "ext.txt"}}}],
         })
-        await plane_prior.fork({"request_id": "p", "context": {"prompt": "x"}, "snapshot": {"generated_text": "", "attempt": 1}})
-        await plane_prior.fork({"request_id": "p", "context": {"prompt": "x"}, "snapshot": {"generated_text": "y", "attempt": 2}})
-        self.assertEqual(len(fb_prior.submitted[-1].drafts), 3)
-        self.assertIn("2.txt", fb_prior.submitted[-1].drafts[0].text)
-        self.assertIn("ext.txt", fb_prior.submitted[-1].drafts[1].text)
-        self.assertIn("1.txt", fb_prior.submitted[-1].drafts[2].text)
+        await plane_latest.fork({"request_id": "p", "context": {"prompt": "x"}, "snapshot": {"generated_text": "", "attempt": 1}})
+        await plane_latest.fork({"request_id": "p", "context": {"prompt": "x"}, "snapshot": {"generated_text": "y", "attempt": 2}})
+        self.assertEqual(len(fb_latest.submitted[-1].drafts), 2)
+        self.assertIn("2.txt", fb_latest.submitted[-1].drafts[0].text)
+        self.assertIn("ext.txt", fb_latest.submitted[-1].drafts[1].text)
 
     async def test_streaming_fork_ndjson_emits_calls_before_completion(self) -> None:
         import json

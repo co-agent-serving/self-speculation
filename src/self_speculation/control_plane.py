@@ -6,7 +6,6 @@ import asyncio
 import hashlib
 import inspect
 import json
-import math
 import threading
 import time
 from collections.abc import Mapping, Sequence
@@ -39,7 +38,7 @@ from .engines import (
     verify_fork_cache,
 )
 from .forks import PrefixForkBuilder, PromptRenderer, render_fork_base
-from .models import InferenceRequest, StreamSnapshot, TokenLogprob, ToolCall, json_dumps_bytes, json_loads
+from .models import InferenceRequest, StreamSnapshot, ToolCall, json_dumps_bytes, json_loads
 from .protocols import (
     ProfileRegistry,
     ProfileResolution,
@@ -52,12 +51,10 @@ DEFAULT_FORK_MAX_TOKENS = 512
 MAX_PREWARM_WAIT_SECONDS = 4.0
 ACTOR_PROMPT_TAIL_TOKENS = 24
 ACTOR_PROMPT_TAIL_CHARS = 192
-MAX_TRAILING_TOKENS_AFTER_CALL = 3
 CANDIDATE_ID_HASH_LENGTH = 16
 MAX_CACHED_BOUNDARIES = 64
 MAX_CACHED_TOKEN_SEQUENCES = 256
 DEFAULT_MAX_GENERATED_TOKENS = 131072
-FORK_SUPERSESSION_LAG_TOKENS = 8
 MAX_CACHED_ACTOR_PROMPTS = 32
 INCREMENTAL_TOKENIZE_BACKOFF_TOKENS = 32
 INCREMENTAL_TOKENIZE_MIN_OVERLAP_CHARS = 16
@@ -86,85 +83,6 @@ def _array(value: Any, *, field: str) -> tuple[Any, ...]:
     if not isinstance(value, list):
         raise ValueError(f"{field} must be an array")
     return tuple(value)
-
-
-def _locate_raw(generated: str, call: ToolCall, cursor: int) -> tuple[int, int] | None:
-    if not call.raw:
-        return None
-    if (pos := generated.find(call.raw, cursor)) >= 0:
-        return pos, pos + len(call.raw)
-    if (name_in_raw := call.raw.find(call.name)) >= 0:
-        tail = call.raw[name_in_raw:]
-        if (tail_pos := generated.find(tail, cursor)) >= 0:
-            return tail_pos, tail_pos + len(tail)
-    return None
-
-
-def _token_bounds(tokens: tuple[TokenLogprob, ...]) -> tuple[str, list[tuple[int, int]]]:
-    bounds: list[tuple[int, int]] = []
-    offset = 0
-    for token in tokens:
-        end = offset + len(token.token)
-        bounds.append((offset, end))
-        offset = end
-    return "".join(token.token for token in tokens), bounds
-
-
-def _tool_name_logprobs(tokens: tuple[TokenLogprob, ...], calls: tuple[ToolCall, ...]) -> dict[str, Any]:
-    """Measure only generated tokens overlapping decoded tool names."""
-    generated, bounds = _token_bounds(tokens)
-    spans = [(l, r, t.logprob) for t, (l, r) in zip(tokens, bounds) if t.logprob is not None and math.isfinite(t.logprob)]
-    selected: list[float] = []
-    cursor = matched_calls = 0
-    for call in calls:
-        raw_span = _locate_raw(generated, call, cursor)
-        if (start := generated.find(call.name, raw_span[0] if raw_span else cursor)) < 0:
-            continue
-        end = start + len(call.name)
-        if values := [val for l, r, val in spans if l < end and r > start]:
-            selected.extend(values)
-            matched_calls += 1
-        cursor = max(end, raw_span[1]) if raw_span else end
-    if not selected:
-        return {"token_count": 0, "matched_calls": 0}
-    minimum = min(selected)
-    return {"token_count": len(selected), "matched_calls": matched_calls, "minimum": minimum, "minimum_probability": math.exp(minimum)}
-
-
-def _per_call_logprobs(
-    tokens: tuple[TokenLogprob, ...], calls: tuple[ToolCall, ...]
-) -> tuple[dict[str, Any], ...]:
-    """Decompose generated token logprobs per decoded call for prefix-confidence gating."""
-    generated, bounds = _token_bounds(tokens)
-    per_call: list[dict[str, Any]] = []
-    cursor = 0
-    for index, call in enumerate(calls):
-        raw_span = _locate_raw(generated, call, cursor)
-        if raw_span is not None:
-            span_start = raw_span[0] if call.raw and generated.startswith(call.raw, raw_span[0]) else cursor
-            span_end = raw_span[1]
-        elif (name_pos := generated.find(call.name, cursor)) >= 0:
-            span_start = cursor if index == 0 else name_pos
-            next_call = calls[index + 1] if index + 1 < len(calls) else None
-            after = name_pos + len(call.name)
-            next_start = generated.find(next_call.raw, after) if (next_call and next_call.raw) else -1
-            if next_call is not None and next_start < 0:
-                next_start = generated.find(next_call.name, after)
-            span_end = next_start if next_start >= 0 else len(generated)
-        else:
-            span_start, span_end = cursor, len(generated) if index + 1 == len(calls) else cursor
-
-        call_tokens = tuple(t for t, (l, r) in zip(tokens, bounds) if l < span_end and r > span_start)
-        values = [t.logprob for t in call_tokens if t.logprob is not None and math.isfinite(t.logprob)]
-        per_call.append(
-            {
-                "token_count": len(values), "mean": sum(values) / len(values),
-                "minimum": min(values), "tool_name": _tool_name_logprobs(call_tokens, (call,)),
-            }
-            if values else {"token_count": 0}
-        )
-        cursor = max(cursor, span_end)
-    return tuple(per_call)
 
 
 def _action_identity(value: Any, *, candidate_id: str) -> dict[str, Any] | None:
@@ -620,9 +538,6 @@ class SnapshotForkRunner:
         temperature = float(options.get("temperature", 0.0))
         if temperature < 0:
             raise ValueError("temperature must be non-negative")
-        require_logprobs = bool(options.get("require_logprobs", False))
-        if require_logprobs and not self.engine.capabilities.logprobs:
-            raise ValueError(f"engine {self.engine.name!r} does not expose token logprobs")
 
         profile_renderer = self.prompt_renderers.get(resolution.profile.prompt_renderer) if resolution is not None else None
         if (
@@ -657,7 +572,7 @@ class SnapshotForkRunner:
         stop_sequences = tuple(str(item) for item in raw_stop if str(item)) if isinstance(raw_stop, (list, tuple)) else ()
         raw_max_calls = options.get("max_calls")
         max_calls = _positive_integer(raw_max_calls, field="max_calls", fallback=0) if raw_max_calls is not None else None
-        extra: dict[str, Any] = {"logprobs": True, "top_logprobs": 1} if require_logprobs else {}
+        extra: dict[str, Any] = {}
         close_text = resolution.profile.close_text if resolution is not None else tool_call_syntax(continuation.tool_format).close
         if (close_text or continuation.boundary) and self.engine.capabilities.stop_str_in_output:
             extra.setdefault("skip_special_tokens", False)
@@ -677,12 +592,10 @@ class SnapshotForkRunner:
         track_tc_prefix = False
         actor_close_pos = -1
         actor_boundary_pos = -1
-        snapshot_gen_len = 0
         last_checked_gen_len = 0
         if actor_prompt_ids is not None and entry is not None:
             gen_ids = list(entry.generated_ids)
-            snapshot_gen_len = len(gen_ids)
-            last_checked_gen_len = snapshot_gen_len
+            last_checked_gen_len = len(gen_ids)
             if continuation.reasoning_format is not None:
                 envelope = next(
                     (e for e in self.continuation_planner.envelopes if e.name == continuation.reasoning_format),
@@ -742,10 +655,7 @@ class SnapshotForkRunner:
         first_chunk_ms: float | None = None
         output_chunks = 0
         decoded_tokens = 0
-        logprob_tokens: list[TokenLogprob] = []
-        decoded_logprob_count = 0
         trailing_after_call = ""
-        trailing_tokens = 0
         stopped_early = False
         stream_finished = False
         cache_read_tokens = 0
@@ -779,7 +689,7 @@ class SnapshotForkRunner:
                                 superseded = (
                                     (bool(call_close_ids) and _find_subsequence(actor_tc_tail, call_close_ids) >= 0)
                                     or (common > 0 and fork_tc_ids[:common] != actor_tc_tail[:common])
-                                    or (len(actor_tc_tail) > len(fork_tc_ids) + FORK_SUPERSESSION_LAG_TOKENS)
+                                    or (len(actor_tc_tail) > len(fork_tc_ids))
                                 )
                             if superseded:
                                 if decoded:
@@ -789,9 +699,8 @@ class SnapshotForkRunner:
                 if first_chunk_ms is None:
                     first_chunk_ms = (time.perf_counter() - fork_built_at) * 1000
                 output_chunks += int(chunk.has_output)
-                chunk_tokens = max(len(chunk.token_ids), len(chunk.logprobs), int(chunk.has_output))
+                chunk_tokens = max(len(chunk.token_ids), int(chunk.has_output))
                 decoded_tokens += chunk_tokens
-                logprob_tokens.extend(chunk.logprobs)
                 if chunk.finish_reason is not None:
                     stream_finished = True
                 cache_read_tokens = max(cache_read_tokens, int(chunk.usage.get("cache_read_tokens", 0)))
@@ -805,33 +714,15 @@ class SnapshotForkRunner:
                             newly_decoded, actor_request.tools, format_name=format_name
                         ):
                             on_tool_call(coerced)
-                    decoded_logprob_count = len(logprob_tokens)
                     last_raw = newly_decoded[-1].raw or ""
                     buf = getattr(decoder, "buffer", "")
                     end_pos = buf.rfind(last_raw) if (last_raw and buf) else -1
                     trailing_after_call = buf[end_pos + len(last_raw) :] if end_pos >= 0 else ""
-                    trailing_tokens = 0
                 elif decoded:
                     trailing_after_call += chunk.text
-                    trailing_tokens += max(1, chunk_tokens)
                 if decoded and not stream_finished and (self.cache_policy != "required" or cache_read_tokens > 0):
-                    reached_max = (
-                        max_calls is not None
-                        and len(decoded) >= max_calls
-                        and (
-                            not close_text
-                            or close_text in chunk.text
-                            or close_text in trailing_after_call
-                            or trailing_tokens >= MAX_TRAILING_TOKENS_AFTER_CALL
-                        )
-                    )
-                    actor_advanced = (
-                        used_exact_token_ids
-                        and (last_checked_gen_len - snapshot_gen_len) >= FORK_SUPERSESSION_LAG_TOKENS
-                    )
                     if (
-                        reached_max
-                        or actor_advanced
+                        (max_calls is not None and len(decoded) >= max_calls)
                         or decoded_tokens >= effective_max_draft_tokens
                         or _trailing_exited_tool_calls(
                             trailing_after_call, continuation.boundary, close_text, inner_prefix
@@ -848,14 +739,11 @@ class SnapshotForkRunner:
                             tail_decoded, actor_request.tools, format_name=format_name
                         ):
                             on_tool_call(coerced)
-                    decoded_logprob_count = len(logprob_tokens)
         finally:
             close = getattr(iterator, "aclose", None)
             if close is not None:
                 await close()
 
-        if stopped_early and decoded_logprob_count > 0:
-            logprob_tokens = logprob_tokens[:decoded_logprob_count]
         if not decoded:
             raise ValueError("self-speculation fork produced no complete tool call")
         cache_evidence = verify_fork_cache(
@@ -882,19 +770,6 @@ class SnapshotForkRunner:
             ).encode("utf-8")
         candidate_id = "self:" + hashlib.sha256(raw_sig).hexdigest()[:CANDIDATE_ID_HASH_LENGTH]
         fork_completed_at = time.perf_counter()
-        logprob_values = [t.logprob for t in logprob_tokens if t.logprob is not None and math.isfinite(t.logprob)]
-        logprob_tuple = tuple(logprob_tokens)
-        logprob_obs: dict[str, Any] = (
-            {
-                "token_count": len(logprob_values),
-                "mean": sum(logprob_values) / len(logprob_values),
-                "minimum": min(logprob_values),
-                "tool_name": _tool_name_logprobs(logprob_tuple, calls),
-                **({"per_call": _per_call_logprobs(logprob_tuple, calls)} if len(calls) > 1 else {}),
-            }
-            if logprob_values
-            else {"token_count": 0}
-        )
         profile_map = resolution.to_mapping() if resolution is not None else None
         fork_meta: dict[str, Any] = {
             "prefill_wait_ms": prefill_wait_ms,
@@ -905,7 +780,6 @@ class SnapshotForkRunner:
             "output_chunks": output_chunks,
             "decoded_tokens": decoded_tokens,
             "exact_token_ids": used_exact_token_ids,
-            "logprobs": logprob_obs,
             "cache": cache_evidence.to_mapping(),
             "probe": {
                 "attempt": probe_attempt,
@@ -1072,7 +946,6 @@ def _chat_template(payload: Mapping[str, Any]) -> str | None:
 class _ControlState:
     external: DraftBundle | None = None
     self_draft: DraftRequest | None = None
-    prior_self_drafts: list[DraftRequest] = field(default_factory=list)
     closed: bool = False
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     active_forks: set[asyncio.Task[DraftRequest]] = field(default_factory=set)
@@ -1107,12 +980,9 @@ class SelfSpeculationControlPlane:
         *,
         fork_runner: SnapshotForkRunner | None = None,
         max_closed_requests: int = 4096,
-        max_self_drafts: int = 2,
     ) -> None:
         if max_closed_requests <= 0:
             raise ValueError("max_closed_requests must be positive")
-        if max_self_drafts <= 0:
-            raise ValueError("max_self_drafts must be positive")
         self.feedback = feedback
         self.candidate_builder = candidate_builder
         self.fork_runner = fork_runner
@@ -1120,7 +990,6 @@ class SelfSpeculationControlPlane:
         self._states_lock = asyncio.Lock()
         self._closed_requests: dict[str, None] = {}
         self._max_closed_requests = max_closed_requests
-        self._max_self_drafts = max_self_drafts
         self._actor_thinking_kwargs: dict[str, dict[str, Any]] = {}
         self._actor_req_prefix_sig: dict[str, tuple[str, bytes]] = {}
         self._actor_sig_prefill: dict[tuple[str, bytes], asyncio.Event] = {}
@@ -1429,11 +1298,7 @@ class SelfSpeculationControlPlane:
         attempt: int = 0,
         fallback_tokens: int = 0,
     ) -> DraftReceipt:
-        combined = self._combined(request_id, state, wait_for_active=wait_for_active, include_prior_self=True)
-        observed = (
-            self._combined(request_id, state, wait_for_active=wait_for_active, include_prior_self=False)
-            if state.prior_self_drafts else combined
-        )
+        combined = self._combined(request_id, state, wait_for_active=wait_for_active)
         reg_key = _bundle_registration_key(combined)
         if state.last_submitted_key == reg_key and state.last_submitted_receipt and state.last_submitted_receipt.registered:
             receipt = state.last_submitted_receipt
@@ -1453,7 +1318,7 @@ class SelfSpeculationControlPlane:
                 )
             if receipt.registered:
                 state.last_submitted_key, state.last_submitted_receipt = reg_key, receipt
-        return _receipt_with_bundle_observation(receipt, observed)
+        return _receipt_with_bundle_observation(receipt, combined)
 
     async def submit_candidates(self, payload: Mapping[str, Any]) -> DraftReceipt:
         request_id = _payload_request_id(payload)
@@ -1519,12 +1384,6 @@ class SelfSpeculationControlPlane:
                 raise ControlRequestClosedError(
                     f"self-speculation fork attempt {attempt} for {request_id!r} was superseded by attempt {state.latest_fork_attempt}"
                 )
-            if self._max_self_drafts > 1:
-                new_id = _draft_identity(draft)
-                prior = [item for item in state.prior_self_drafts if _draft_identity(item) != new_id]
-                if state.self_draft is not None and _draft_identity(state.self_draft) != new_id:
-                    prior.insert(0, state.self_draft)
-                state.prior_self_drafts = prior[: self._max_self_drafts - 1]
             state.self_draft = draft
             options = payload.get("options")
             return await self._commit_bundle(
@@ -1621,17 +1480,11 @@ class SelfSpeculationControlPlane:
         state: _ControlState,
         *,
         wait_for_active: bool = True,
-        include_prior_self: bool = False,
     ) -> DraftBundle:
         drafts = list(state.external.drafts if state.external is not None else ())
         self_id = _draft_identity(state.self_draft) if state.self_draft is not None else None
         if state.self_draft is not None:
             drafts.append(state.self_draft)
-        prior_ids: set[tuple[object, ...]] = set()
-        if include_prior_self and state.prior_self_drafts:
-            for item in state.prior_self_drafts:
-                prior_ids.add(_draft_identity(item))
-                drafts.append(item)
         distinct: list[DraftRequest] = []
         identities: list[tuple[object, ...]] = []
         positions: dict[tuple[object, ...], int] = {}
@@ -1644,14 +1497,12 @@ class SelfSpeculationControlPlane:
                 identities.append(identity)
             else:
                 distinct[pos] = _merge_draft_metadata(distinct[pos], draft)
-        # Prioritize: (0) multi-source consensus, (1) latest thinking-conditioned self-fork,
-        # (2) calibrated external drafts, (3) prior self-forks.
+        # Prioritize: (0) multi-source consensus, (1) latest thinking-conditioned self-fork, (2) external drafts.
         order = sorted(
             range(len(distinct)),
             key=lambda i: (
                 0 if len(distinct[i].metadata.get("sources") or ()) > 1
                 else 1 if identities[i] == self_id
-                else 3 if identities[i] in prior_ids and not (set(distinct[i].metadata.get("sources") or ()) - {"self-speculation"})
                 else 2,
                 i,
             ),
