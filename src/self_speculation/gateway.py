@@ -636,6 +636,8 @@ def create_gateway_app(
                             "event": "drafter_kv_shared", "cache_mode": kv_plan["cache_mode"],
                             "ttft_ms": round((first_at - t_start) * 1000, 2) if first_at else None,
                             "total_ms": round((now - t_start) * 1000, 2), "calls": emitted_calls,
+                            "early_stop": early_stop,
+                            "single_call": parsed_body.get("parallel_tool_calls") is False,
                         })
 
                 return StreamingResponse(kv_chat_stream(), status_code=200, headers=comp_headers, media_type="text/event-stream")
