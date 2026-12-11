@@ -409,6 +409,7 @@ def create_gateway_app(
                         "wall_ms": round((time.perf_counter() - t0) * 1000, 2),
                         "first_call_ms": first_call_ms,
                         "d3_async": bool(receipt.details.get("d3_async")),
+                        "calls": len(self_cand.get("tool_calls") or ()) if self_cand else 0,
                         "tool_calls": self_cand.get("tool_calls") if self_cand else None,
                         "fork": self_cand.get("fork") if self_cand else None,
                         "draft_token_count": receipt.draft_token_count,
