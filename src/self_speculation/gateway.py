@@ -548,6 +548,7 @@ def create_gateway_app(
                     trailing_after_call = ""
                     forced_unmatched_tail = ""
                     forced_prefix = bool(kv_plan.get("decoder_prefix"))
+                    single_call = parsed_body.get("parallel_tool_calls") is False
                     boundary, close_text, inner_prefix = (
                         kv_plan.get("boundary") or "",
                         kv_plan.get("close_text") or "",
@@ -586,6 +587,9 @@ def create_gateway_app(
                                         )
                                         for frame in frames:
                                             yield frame
+                                        if single_call and emitted_calls >= 1:
+                                            early_stop = True
+                                            break
                                         last_raw = newly[-1].raw or ""
                                         dec_buf = getattr(decoder, "buffer", "")
                                         end_pos = dec_buf.rfind(last_raw) if (last_raw and dec_buf) else -1
@@ -634,7 +638,7 @@ def create_gateway_app(
                             "ttft_ms": round((first_at - t_start) * 1000, 2) if first_at else None,
                             "total_ms": round((now - t_start) * 1000, 2), "calls": emitted_calls,
                             "early_stop": early_stop,
-                            "single_call": parsed_body.get("parallel_tool_calls") is False,
+                            "single_call": single_call,
                         })
 
                 return StreamingResponse(kv_chat_stream(), status_code=200, headers=comp_headers, media_type="text/event-stream")

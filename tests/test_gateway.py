@@ -156,6 +156,7 @@ class GatewayTest(unittest.TestCase):
                 "messages": messages,
                 "tools": tools,
                 "tool_choice": "required",
+                "parallel_tool_calls": False,
                 "chat_template_kwargs": {"enable_thinking": False},
             }
             dresp = client.post("/v1/chat/completions", json=drafter_body, headers=auth_headers)
@@ -172,7 +173,15 @@ class GatewayTest(unittest.TestCase):
             fn = tc_chunks[0]["choices"][0]["delta"]["tool_calls"][0]["function"]
             self.assertEqual(fn["name"], "read")
             self.assertEqual(json.loads(fn["arguments"]), {"path": "a.py"})
-            self.assertTrue(any(e.get("event") == "drafter_kv_shared" and e.get("cache_mode") == "exact_ids" for e in events))
+            self.assertTrue(
+                any(
+                    e.get("event") == "drafter_kv_shared"
+                    and e.get("cache_mode") == "exact_ids"
+                    and e.get("early_stop") is True
+                    and e.get("single_call") is True
+                    for e in events
+                )
+            )
 
     def test_gzip_middleware_on_control_routes_and_auth_check(self) -> None:
         app, _cp, _events = self._make_gateway(lambda _req: httpx.Response(200, json={"ok": True}), auth_token="secret")

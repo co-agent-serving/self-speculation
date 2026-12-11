@@ -605,6 +605,8 @@ class SnapshotForkRunner:
                     close_ids = await self._cached_tokenize(envelope.close)
             boundary_ids = await self._cached_tokenize(continuation.boundary)
             call_close_ids = await self._cached_tokenize(close_text) if close_text else ()
+            if max_calls == 1 and len(call_close_ids) == 1 and "stop_token_ids" not in extra:
+                extra["stop_token_ids"] = [call_close_ids[0]]
             actor_close_pos, actor_boundary_pos = _boundary_status(gen_ids, close_ids, boundary_ids)
             if actor_boundary_pos >= 0:
                 raise ControlRequestClosedError("self-speculation fork superseded by actor tool call")
@@ -1260,6 +1262,9 @@ class SelfSpeculationControlPlane:
         if force_call and payload.get("parallel_tool_calls") is False and "stop" not in completion_body and close_text:
             completion_body["stop"] = [close_text]
             completion_body["include_stop_str_in_output"] = True
+            close_ids = _cached_suffix_ids(close_text)
+            if len(close_ids) == 1 and "stop_token_ids" not in completion_body:
+                completion_body["stop_token_ids"] = [close_ids[0]]
         inner_prefix = (
             cont.decoder_prefix[len(cont.boundary) :].lstrip()
             if cont.boundary and cont.decoder_prefix.startswith(cont.boundary)
