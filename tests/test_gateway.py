@@ -262,6 +262,24 @@ class GatewayTest(unittest.TestCase):
             self.assertEqual(early_plan["completion_body"]["prompt"][:3], [40, 50, 60])
             self.assertEqual(render_calls, 0)
 
+            # Drafter arriving AFTER Actor registered (still prefilling) waits cleanly via bool prefill_ready.
+            late_messages = [{"role": "user", "content": "drafter-after-actor"}]
+            late_actor = {**actor_body, "request_id": "req-early-actor", "messages": late_messages}
+            late_drafter = {**drafter_body, "messages": late_messages}
+            cp.register_actor_context("req-early-actor", late_actor, wait_for_prefill=True)
+            late_wait = asyncio.create_task(
+                cp.acquire_prefix_prefill(late_drafter, timeout_s=1.0, actor_request_id="req-early-actor")
+            )
+            await asyncio.sleep(0.01)
+            self.assertFalse(late_wait.done())
+            cp.register_actor_token_ids("req-early-actor", [70, 80, 90], prompt_text="<|im_start|>assistant\n<think>\n")
+            (await late_wait)(False)
+            late_plan = cp.plan_kv_shared_chat_request(
+                late_drafter, render_prompt=fail_render, encode_tokens=lambda text: [ord(ch) for ch in text[:4]]
+            )
+            self.assertEqual(late_plan["cache_mode"], "exact_ids")
+            self.assertEqual(late_plan["completion_body"]["prompt"][:3], [70, 80, 90])
+
             # Concurrent Drafters without an Actor ID coalesce behind the first Drafter's prefill.
             drafter_pre = {**drafter_body, "messages": [{"role": "user", "content": "drafter-first"}]}
             leader_release = await cp.acquire_prefix_prefill(drafter_pre, timeout_s=1.0)

@@ -524,7 +524,8 @@ def create_gateway_app(
                         encode_tokens=encode_draft,
                         prefix_sig=prefix_sig,
                     )
-            except Exception:
+            except Exception as exc:
+                emit({"event": "drafter_kv_shared_err", "error": f"{type(exc).__name__}: {exc}"})
                 kv_plan = None
             if kv_plan is None:
                 release_prefill(False)

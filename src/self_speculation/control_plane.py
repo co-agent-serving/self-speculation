@@ -1087,7 +1087,7 @@ class SelfSpeculationControlPlane:
         actor_id = str(actor_request_id or "").strip() or None
         if actor_id is not None and actor_id not in self._closed_requests:
             actor_entry = self.fork_runner._actors.get(actor_id)
-            if actor_entry is None or not actor_entry.prefill_ready.is_set():
+            if actor_entry is None or not actor_entry.prefill_ready:
                 id_ev = self._actor_id_prefill.setdefault(actor_id, asyncio.Event())
                 while len(self._actor_id_prefill) > MAX_INFLIGHT_ACTOR_REQUESTS:
                     evicted_id = next(iter(self._actor_id_prefill))
